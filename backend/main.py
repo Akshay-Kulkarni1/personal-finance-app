@@ -19,6 +19,7 @@ import agent
 import appdb
 import auth
 import bank
+import tracking
 import eyes
 import ledger
 import privacy
@@ -33,6 +34,7 @@ logger = logging.getLogger("ahead.http")
 # Auth and banking are isolated from the legacy shared demo ledger.
 app.include_router(auth.router)
 app.include_router(bank.router)
+app.include_router(tracking.router)
 app.include_router(privacy.router)
 
 
@@ -129,7 +131,7 @@ async def guard(request: Request, call_next):
                 if response is None and path.startswith("/bank/") and os.getenv("AHEAD_ENV") == "production" and not who["email_verified_at"]:
                     response = JSONResponse({"detail": "Verify your email before connecting banks"}, status_code=403)
                 # Never serve the legacy shared demo ledger as user financial data.
-                if response is None and not path.startswith(("/auth/", "/bank/")) and not _demo_mode():
+                if response is None and not path.startswith(("/auth/", "/bank/", "/tracking/")) and not _demo_mode():
                     response = JSONResponse({"detail": "This demo-only feature is not yet connected to your personal financial data"}, status_code=503)
     if response is None:
         response = await call_next(request)
@@ -138,7 +140,7 @@ async def guard(request: Request, call_next):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Permissions-Policy"] = "geolocation=()"
-    if path.startswith(("/auth/", "/bank/", "/ops/")):
+    if path.startswith(("/auth/", "/bank/", "/tracking/", "/ops/")):
         response.headers["Cache-Control"] = "no-store"
     if os.getenv("AHEAD_ENV") == "production":
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
@@ -149,7 +151,7 @@ async def guard(request: Request, call_next):
 
 app.add_middleware(CORSMiddleware,
                    allow_origins=_allowed_origins(),
-                   allow_credentials=True, allow_methods=["GET", "POST", "OPTIONS"],
+                   allow_credentials=True, allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
                    allow_headers=["Content-Type", "X-CSRF-Token"])
 
 

@@ -6,14 +6,7 @@ import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import { useStore } from "@/lib/store";
 import { useAuth } from "@/lib/auth";
-
-const TABS = [
-  { href: "/", label: "Home" },
-  { href: "/accounts", label: "Banks" },
-  { href: "/alerts", label: "Alerts" },
-  { href: "/plan", label: "Plan" },
-  { href: "/ask", label: "Ask" },
-];
+import { visibleTabs } from "@/lib/route-access";
 
 export function Nav() {
   const path = usePathname();
@@ -36,7 +29,7 @@ export function Nav() {
         </Link>
         <nav aria-label="Main" className="mx-auto min-w-0">
           <ul className="flex gap-1 rounded-full bg-bg p-1">
-            {TABS.filter(({ href }) => demoMode || href === "/" || href === "/accounts").map(({ href, label }) => {
+            {visibleTabs(demoMode).map(({ href, label }) => {
               const active = href === "/" ? path === "/" : path.startsWith(href);
               return (
                 <li key={href}>

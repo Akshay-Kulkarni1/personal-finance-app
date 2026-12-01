@@ -64,7 +64,7 @@ def acceptance():
     appdb.initialize()
     with appdb.connect() as c:
         versions = [r["version"] for r in appdb.execute(c, "SELECT version FROM app_schema_migrations ORDER BY version")]
-        assert versions == [1, 2, 3, 4, 5], versions
+        assert versions == [1, 2, 3, 4, 5, 6], versions
         old = appdb.execute(c, "SELECT email,email_verified_at FROM app_users WHERE id=?", ("old-user",)).fetchone()
         assert old["email"] == "existing@example.test" and old["email_verified_at"] is None
         old_session = appdb.execute(c, "SELECT id FROM app_sessions WHERE user_id=?", ("old-user",)).fetchone()

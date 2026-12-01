@@ -55,6 +55,14 @@ EXPORT_TABLES = {
     "bank_transactions": """SELECT id,connection_id,account_id,date,amount,amount_decimal,
         currency,name,merchant,category,pending,pending_transaction_id
         FROM app_bank_transactions WHERE user_id=? ORDER BY date,id""",
+    "manual_accounts": """SELECT id,name,currency,created_at FROM app_manual_accounts WHERE user_id=? ORDER BY id""",
+    "manual_transactions": """SELECT id,request_id,account_id,date,amount_x100,currency,name,merchant,
+        category_id,activity_type,transfer_group_id,created_at FROM app_manual_transactions
+        WHERE user_id=? ORDER BY date,id""",
+    "transaction_categories": """SELECT id,name,created_at FROM app_transaction_categories
+        WHERE user_id=? ORDER BY id""",
+    "transaction_overrides": """SELECT bank_transaction_id,activity_type,category_id,category_set
+        FROM app_transaction_overrides WHERE user_id=? ORDER BY bank_transaction_id""",
     "bank_sync_status": """SELECT connection_id,status,attempts,last_success_at
         FROM app_bank_sync_jobs WHERE user_id=? ORDER BY connection_id""",
     "audit_history": """SELECT action,created_at,detail FROM app_audit WHERE user_id=? ORDER BY created_at,id""",

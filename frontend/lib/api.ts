@@ -112,6 +112,15 @@ export type MfaChallenge = { mfa_required: true; challenge: string };
 export type UserSession = { id: string; current: boolean; created_at: number; expires_at: number };
 export type BankConnection = { id: string; institution_id: string | null; institution_name: string | null; status: string; created_at: number; updated_at: number; last_synced_at: number | null; sync_status: string | null; next_sync_at: number | null; sync_error: string | null };
 export type BankAccount = { id: string; connection_id: string; name: string; mask: string | null; type: string | null; subtype: string | null; currency: string | null; current_balance: number | null; available_balance: number | null; updated_at: number };
+export type ActivityType = "income" | "spending" | "transfer" | "card_payment" | "loan_payment" | "refund" | "unclassified";
+export type TrackedAccount = { id: string; key: string; source: "bank" | "manual"; name: string; currency: string | null; mask?: string | null; subtype?: string | null; type?: string | null };
+export type TrackedCategory = { id: string | null; key: string; source: "provider" | "custom"; name: string };
+export type TrackedTransaction = { id: string; source: "bank" | "manual"; account_id: string; account_key: string; account_name: string; date: string; amount: string; amount_x100: number; currency: string; name: string; merchant: string | null; category_id: string | null; category_key: string; category_name: string | null; activity_type: ActivityType; pending: number; provider_category: string | null; category_detail: string | null; pending_transaction_id: string | null; transfer_group_id: string | null };
+export type TrackingSummary = { currency: string; transactions: number; income: string; spending: string; refunds: string; net_spending: string; unclassified_inflows: string; pending_count: number };
+export type TrackingPage = { transactions: TrackedTransaction[]; summaries: TrackingSummary[]; next_offset: number | null; offset: number; limit: number; summary_scope: "posted_only" };
+export type TrackingFilters = { start_date?: string; end_date?: string; account?: string; category?: string; activity?: ActivityType | ""; currency?: string; limit?: number; offset?: number };
+export type ManualTransactionInput = { request_id: string; account_id: string; date: string; amount: string; name: string; merchant?: string | null; activity_type: ActivityType; category_id?: string | null };
+
 export type BankTransaction = { id: string; account_id: string; date: string; amount: number; amount_decimal: string | null; currency: string | null; pending_transaction_id: string | null; name: string; merchant: string | null; category: string | null; pending: number };
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
@@ -154,6 +163,25 @@ export const api = {
   revokeSession: (session_id: string) => call<{ ok: boolean }>("/auth/sessions/revoke", { method: "POST", body: JSON.stringify({ session_id }) }),
   logout: () => call<{ ok: boolean }>("/auth/logout", { method: "POST" }),
   deleteAccount: (password: string, code?: string) => call<{ deleted: boolean }>("/auth/privacy/delete", { method: "POST", body: JSON.stringify({ password, code: code || null }) }),
+  trackedAccounts: () => call<{ accounts: TrackedAccount[] }>("/tracking/accounts"),
+  createManualAccount: (name: string, currency: string) => call<TrackedAccount>("/tracking/accounts", { method: "POST", body: JSON.stringify({ name, currency }) }),
+  deleteManualAccount: (id: string) => call("/tracking/accounts/" + encodeURIComponent(id), { method: "DELETE" }),
+  trackedCategories: () => call<{ categories: TrackedCategory[] }>("/tracking/categories"),
+  createCategory: (name: string) => call<TrackedCategory>("/tracking/categories", { method: "POST", body: JSON.stringify({ name }) }),
+  renameCategory: (id: string, name: string) => call("/tracking/categories/" + encodeURIComponent(id), { method: "PATCH", body: JSON.stringify({ name }) }),
+  deleteCategory: (id: string) => call("/tracking/categories/" + encodeURIComponent(id), { method: "DELETE" }),
+  trackedTransactions: (filters: TrackingFilters = {}) => {
+    const q = new URLSearchParams();
+    for (const [key, value] of Object.entries(filters)) if (value !== undefined && value !== "") q.set(key, String(value));
+    return call<TrackingPage>("/tracking/transactions?" + q.toString());
+  },
+  createManualTransaction: (body: ManualTransactionInput) => call<{ id: string; created: boolean }>("/tracking/transactions", { method: "POST", body: JSON.stringify(body) }),
+  editManualTransaction: (id: string, changes: Partial<Omit<ManualTransactionInput, "request_id" | "account_id">>) => call("/tracking/transactions/manual/" + encodeURIComponent(id), { method: "PATCH", body: JSON.stringify(changes) }),
+  deleteManualTransaction: (id: string) => call("/tracking/transactions/manual/" + encodeURIComponent(id), { method: "DELETE" }),
+  editBankTransaction: (id: string, changes: { activity_type?: ActivityType | null; category_id?: string | null }) => call("/tracking/transactions/bank/" + encodeURIComponent(id), { method: "PATCH", body: JSON.stringify(changes) }),
+  resetBankTransaction: (id: string) => call("/tracking/transactions/bank/" + encodeURIComponent(id) + "/override", { method: "DELETE" }),
+  createManualTransfer: (data: { request_id: string; from_account_id: string; to_account_id: string; date: string; amount: string; name: string }) => call("/tracking/transfers", { method: "POST", body: JSON.stringify(data) }),
+  deleteManualTransfer: (id: string) => call("/tracking/transfers/" + encodeURIComponent(id), { method: "DELETE" }),
   bankStatus: () => call<{ configured: boolean; environment: string; webhook_configured: boolean }>("/bank/status"),
   bankLinkToken: () => call<{ link_token: string }>("/bank/link-token", { method: "POST" }),
   bankUpdateLinkToken: (connection_id: string) => call<{ link_token: string }>("/bank/update-link-token", { method: "POST", body: JSON.stringify({ connection_id }) }),

@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 import appdb
 import sync_jobs
+from money_tracking import amount_x100, as_text, classify
 from auth import require
 
 router = APIRouter(prefix="/bank", tags=["bank connections"])
@@ -247,12 +248,9 @@ def _get_owned_connection(c, uid, cid):
 def _signed_decimal(amount):
     """Plaid expenses are positive; Ahead inflows positive. Exact decimal is canonical."""
     try:
-        val = -Decimal(str(amount))
-    except (InvalidOperation, TypeError, ValueError) as e:
+        return as_text(-amount_x100(amount))
+    except ValueError as e:
         raise HTTPException(502, "Bank provider sent an invalid amount") from e
-    if not val.is_finite():
-        raise HTTPException(502, "Bank provider sent an invalid amount")
-    return format(val, "f")
 
 
 def sync_connection(user_id, connection_id):
@@ -309,27 +307,54 @@ def sync_connection(user_id, connection_id):
         # Deduplicate repeat transaction ids across pages. Later updates win.
         changes = {t["transaction_id"]: t for t in [*added, *modified]}
         for t in changes.values():
+            collision = appdb.execute(c, """SELECT connection_id FROM app_bank_transactions
+                WHERE user_id=? AND id=?""", (user_id,t["transaction_id"])).fetchone()
+            if collision and collision["connection_id"] != connection_id:
+                # An id belongs to one Plaid Item. Never silently reassign a
+                # previously stored transaction to a different Item.
+                raise HTTPException(409, "Bank transaction identifier collision between connections")
             if t["account_id"] not in permitted:
                 continue
-            category = (t.get("personal_finance_category") or {}).get("primary")
+            provider_category = t.get("personal_finance_category") or {}
+            category = provider_category.get("primary")
+            detail = provider_category.get("detailed")
             account = next((a for a in accounts_data if a["account_id"] == t["account_id"]), {})
             balance = account.get("balances") or {}
             currency = t.get("iso_currency_code") or t.get("unofficial_currency_code") or balance.get("iso_currency_code") or balance.get("unofficial_currency_code")
             amount_text = _signed_decimal(t["amount"])
+            exact = amount_x100(amount_text)
+            activity = classify(category, detail, exact, t.get("name"), account.get("type"), account.get("subtype"))
             appdb.execute(c, """INSERT INTO app_bank_transactions
                 (user_id,id,connection_id,account_id,date,amount,name,merchant,category,pending,
-                 pending_transaction_id,currency,amount_decimal)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,id) DO UPDATE SET
+                 pending_transaction_id,currency,amount_decimal,amount_x100,activity_type,category_detail)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,id) DO UPDATE SET
                 account_id=excluded.account_id,date=excluded.date,amount=excluded.amount,
                 name=excluded.name,merchant=excluded.merchant,category=excluded.category,
                 pending=excluded.pending,pending_transaction_id=excluded.pending_transaction_id,
-                currency=excluded.currency,amount_decimal=excluded.amount_decimal""",
+                currency=excluded.currency,amount_decimal=excluded.amount_decimal,
+                amount_x100=excluded.amount_x100,activity_type=excluded.activity_type,
+                category_detail=excluded.category_detail""",
                 (user_id,t["transaction_id"],connection_id,t["account_id"],t["date"],
                  float(Decimal(amount_text)),t.get("name"),t.get("merchant_name"),category,
-                 int(bool(t.get("pending"))),t.get("pending_transaction_id"),currency,amount_text))
+                 int(bool(t.get("pending"))),t.get("pending_transaction_id"),currency,amount_text,
+                 exact,activity,detail))
         for t in removed:
             appdb.execute(c, "DELETE FROM app_bank_transactions WHERE id=? AND user_id=? AND connection_id=?",
                           (t["transaction_id"], user_id, connection_id))
+        # Carry user edits from authorization to posted transaction before
+        # the FK cascade removes pending. Existing posted edits always win.
+        for t in changes.values():
+            pending_id = t.get("pending_transaction_id")
+            if pending_id and not t.get("pending") and t["account_id"] in permitted:
+                appdb.execute(c, """INSERT INTO app_transaction_overrides
+                    (user_id,bank_transaction_id,activity_type,category_id,category_set)
+                    SELECT o.user_id,?,o.activity_type,o.category_id,o.category_set
+                    FROM app_transaction_overrides o JOIN app_bank_transactions p
+                      ON p.user_id=o.user_id AND p.id=o.bank_transaction_id
+                    WHERE o.user_id=? AND p.connection_id=? AND p.account_id=?
+                      AND p.id=? AND p.pending=1
+                    ON CONFLICT(user_id,bank_transaction_id) DO NOTHING""",
+                    (t["transaction_id"],user_id,connection_id,t["account_id"],pending_id))
         # Even if the provider omits a removed pending transaction, posted linkage
         # tells us the authorization must not be counted twice.
         for t in changes.values():

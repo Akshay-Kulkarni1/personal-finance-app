@@ -4,9 +4,16 @@
 
 **Project:** `ahead-upgrade-from-v4`  
 **Product:** Ahead  
-**Latest release:** Phase 0 · Milestone 8 (credential-free verification and explicit production release gate)
+**Latest development milestone:** Phase 1 · Milestone 1 (unified income and expense tracking)
 
-This cumulative release includes Milestones 1–8. **Development-stage only; not production-ready for real customer finances or money movement.**
+This development release preserves Phase 0 Milestones 1–8 and adds Phase 1 Milestone 1. **Development-stage only; not production-ready for real customer finances or money movement.**
+
+## New in Phase 1 · Milestone 1
+
+- User-owned manual accounts and transactions plus unified account/date/category/activity/currency filters and paginated feed at **Activity**.
+- User-created categories, bank transaction overrides, exact base-currency x100 summary arithmetic, income/expense/payment/transfer/refund classification and paired manual transfers.
+- Additive database migration 6, pending-to-posted override reconciliation, privacy export coverage and Phase 1 regression tests. Existing bank sync, login/security and read-only behavior are retained.
+- Read `PHASE1-M1.md` for API, tests, limitations and local review; `PHASE0-PENDING.md` is still explicitly **OPEN**.
 
 ## What works
 
@@ -65,13 +72,17 @@ The URLs above work **on the machine running the launcher**; this ZIP does not i
 - [Release index](MILESTONES.md)
 - [Local configuration example](backend/.env.example)
 
-Backend test command: `cd backend && .venv/bin/python -m pytest -q tests`. **125 backend tests pass**, including the new version 5 migration and heartbeat checks. A direct real FastAPI HTTP lifecycle smoke test also passed. The Next.js lint/build/Chromium journey and PostgreSQL container tests are **configured but not executed here** (npm registry was unreachable and local PostgreSQL unavailable). See [Milestone 8](PHASE0-MILESTONE-8.md) and [the pending checklist](PHASE0-PENDING.md) for verified evidence, open dependencies and Phase 1 handoff.
+Backend test command: `cd backend && .venv/bin/python -m pytest -q tests`. **136 backend tests pass in the Phase 1 environment (127 baseline + 9 new tests)**, including Phase 1 migration version 6 and heartbeat checks. A direct real FastAPI HTTP lifecycle smoke test also passed. The Next.js lint/build/Chromium journey and PostgreSQL container tests are **configured but not executed here** (npm registry was unreachable and local PostgreSQL unavailable). See [Milestone 8](PHASE0-MILESTONE-8.md) and [the pending checklist](PHASE0-PENDING.md) for verified evidence, open dependencies and Phase 1 handoff.
 
 **Important:** The legacy forecast, budgeting, transfer and subscription actions use shared demonstration data and are not enabled for linked personal accounts. Public launch requires the remaining Phase 0 security, privacy, operational and financial-correctness work.
 
 ## Repeatable credential-free verification
 
 Run `./scripts/verify-phase0-offline.sh` after backend setup. It runs backend tests, real local HTTP registration/privacy, worker heartbeat/operator status and SQLite restore against **temporary test-only data**. No Plaid credentials or real bank account needed. This does **not** establish frontend, PostgreSQL staging or Plaid readiness.
+
+## Phase 1 / M1 verification note
+
+The updated local backend suite passed **136 tests** and `verify-phase0-offline.sh` passed the isolated HTTP/auth/privacy, worker, backup and restore checks. Frontend `npm ci` was blocked by unavailable packages in this execution environment, so this source is **not yet lint/build/browser verified** here. `PHASE1-M1.md` records this limitation and local review commands. The full `PHASE0-PENDING.md` release gates remain open.
 
 ## Phase 0 Sandbox follow-up
 

@@ -13,6 +13,7 @@ Local optional setup (in a disposable development environment):
 CI runs this test after its Next.js/FastAPI HTTP smoke test.
 """
 import argparse
+import re
 import sys
 import uuid
 from urllib.parse import urlsplit
@@ -44,6 +45,48 @@ def run(base):
             expect(page.get_by_text(f"Signed in as {email}")).to_be_visible()
             expect(page.get_by_role("heading", name="Connect your first bank account")).to_be_visible()
             print("PASS: registration from real Chromium, authenticated personal home, no seeded bank data")
+
+            # Phase 1: reproduce the exact Home -> Track manually -> Activity journey.
+            # This previously failed for non-demo users because AuthGate did not
+            # allow /activity and silently sent them back to /.
+            page.get_by_role("link", name="Track manually").click()
+            expect(page).to_have_url(re.compile(r"/activity/?$"))
+            expect(page.get_by_role("heading", name="Income & expenses")).to_be_visible()
+            expect(page.get_by_text("No transactions match your filters.", exact=False)).to_be_visible()
+            # A full reload checks the initial auth/bootstrap path as well.
+            page.reload(wait_until="domcontentloaded")
+            expect(page.get_by_role("heading", name="Income & expenses")).to_be_visible()
+            expect(page).to_have_url(re.compile(r"/activity/?$"))
+            # And exercise the actual Activity nav item, not just a direct URL.
+            nav = page.get_by_role("navigation", name="Main")
+            nav.get_by_role("link", name="Home").click()
+            expect(page.get_by_role("heading", name="Your financial home")).to_be_visible()
+            nav.get_by_role("link", name="Activity").click()
+            expect(page.get_by_role("heading", name="Income & expenses")).to_be_visible()
+            expect(page).to_have_url(re.compile(r"/activity/?$"))
+            print("PASS: real authenticated navigation to Activity via both links and reload")
+            tracking = page.get_by_role("region", name="Manual financial tracking")
+            tracking.get_by_label("Account name").fill("Browser test wallet")
+            tracking.get_by_role("button", name="Add account").click()
+            expect(page.get_by_text("Manual account created.", exact=True)).to_be_visible()
+            tracking.get_by_label("Category name").fill("Browser groceries")
+            tracking.get_by_role("button", name="Add category").click()
+            expect(page.get_by_text("Category created.", exact=True)).to_be_visible()
+            tracking.get_by_label("Manual account").select_option(label="Browser test wallet (USD)")
+            tracking.get_by_label("Signed amount").fill("-34.25")
+            tracking.get_by_label("Description").fill("Browser test purchase")
+            tracking.get_by_label("Category", exact=True).select_option(label="Browser groceries")
+            tracking.get_by_role("button", name="Record transaction").click()
+            expect(page.get_by_text("Transaction recorded.", exact=True)).to_be_visible()
+            summary = page.get_by_role("region", name="Financial summaries")
+            expect(summary.get_by_text("USD 34.25").first).to_be_visible()
+            rows = page.get_by_role("region", name="Unified transaction feed")
+            expect(rows.get_by_text("Browser test purchase")).to_be_visible()
+            rows.get_by_role("button", name="Edit").click()
+            rows.get_by_label("Signed amount").fill("-32.15")
+            rows.get_by_role("button", name="Save edits").click()
+            expect(summary.get_by_text("USD 32.15").first).to_be_visible()
+            print("PASS: browser-created manual account, category, transaction, exact summary and edit")
 
             page.goto("/accounts", wait_until="domcontentloaded")
             expect(page.get_by_role("heading", name="Connected banks")).to_be_visible()

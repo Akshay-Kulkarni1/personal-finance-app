@@ -124,7 +124,7 @@ def test_failed_mfa_challenge_locks_after_five_attempts(env):
 def test_database_migration_and_verified_backup(env):
     appdb.initialize()
     with appdb.connect() as c:
-        assert [r["version"] for r in appdb.execute(c,"SELECT version FROM app_schema_migrations ORDER BY version")] == [1,2,3,4,5]
+        assert [r["version"] for r in appdb.execute(c,"SELECT version FROM app_schema_migrations ORDER BY version")] == [1,2,3,4,5,6]
         c.execute("INSERT INTO app_users(id,email,password_hash,created_at) VALUES ('u1','u1@example.com','hash',0)")
     output = backup.backup(env / "backup" / "backup.sqlite3")
     assert output.stat().st_mode & 0o777 == 0o600
@@ -168,7 +168,7 @@ def test_upgrade_from_previous_session_schema(env):
         assert row["email"] == "old@example.com" and row["email_verified_at"] is None
         session = appdb.execute(c,"SELECT id FROM app_sessions WHERE user_id='existing'").fetchone()
         assert session["id"] and len(session["id"]) == 36
-        assert [r["version"] for r in appdb.execute(c,"SELECT version FROM app_schema_migrations ORDER BY version")] == [1,2,3,4,5]
+        assert [r["version"] for r in appdb.execute(c,"SELECT version FROM app_schema_migrations ORDER BY version")] == [1,2,3,4,5,6]
 
 
 def test_production_requires_verified_email_for_banks(env, monkeypatch):

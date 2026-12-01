@@ -92,6 +92,55 @@ M7_DDL = [
     "CREATE INDEX IF NOT EXISTS app_bank_transactions_connection ON app_bank_transactions(connection_id,account_id)",
 ]
 
+# Phase 1 / Milestone 1: additive user-owned tracking. No legacy tables are dropped.
+P1_COLUMNS = {"app_bank_transactions": {
+    "amount_x100": "BIGINT", "activity_type": "TEXT", "category_detail": "TEXT",
+}}
+P1_DDL = [
+    """CREATE TABLE IF NOT EXISTS app_transaction_categories (
+        id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL, name_key TEXT NOT NULL, created_at BIGINT NOT NULL,
+        UNIQUE(user_id,name_key), UNIQUE(user_id,id))""",
+    """CREATE TABLE IF NOT EXISTS app_manual_accounts (
+        id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL, currency TEXT NOT NULL, created_at BIGINT NOT NULL,
+        UNIQUE(user_id,id))""",
+    """CREATE TABLE IF NOT EXISTS app_manual_transactions (
+        id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL, account_id TEXT NOT NULL, date TEXT NOT NULL,
+        amount_x100 BIGINT NOT NULL, currency TEXT NOT NULL, name TEXT NOT NULL,
+        merchant TEXT, category_id TEXT, activity_type TEXT NOT NULL,
+        transfer_group_id TEXT, created_at BIGINT NOT NULL,
+        FOREIGN KEY (user_id,account_id) REFERENCES app_manual_accounts(user_id,id) ON DELETE CASCADE,
+        FOREIGN KEY (category_id) REFERENCES app_transaction_categories(id) ON DELETE SET NULL,
+        UNIQUE(user_id,request_id))""",
+    "CREATE INDEX IF NOT EXISTS app_manual_transactions_date ON app_manual_transactions(user_id,date,id)",
+    """CREATE TABLE IF NOT EXISTS app_transaction_overrides (
+        user_id TEXT NOT NULL, bank_transaction_id TEXT NOT NULL,
+        activity_type TEXT, category_id TEXT, category_set INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(user_id,bank_transaction_id),
+        FOREIGN KEY (user_id,bank_transaction_id)
+            REFERENCES app_bank_transactions(user_id,id) ON DELETE CASCADE,
+        FOREIGN KEY (category_id)
+            REFERENCES app_transaction_categories(id) ON DELETE SET NULL)""",
+    "CREATE INDEX IF NOT EXISTS app_bank_transactions_user_date_id ON app_bank_transactions(user_id,date,id)",
+]
+
+
+def _backfill_phase1(c):
+    """Reconcile existing Plaid rows from canonical decimal text, not SQL floats."""
+    from money_tracking import amount_x100, as_text, classify
+    rows = execute(c, """SELECT t.user_id,t.id,t.amount_decimal,t.amount,t.category,t.name,
+        a.type,a.subtype FROM app_bank_transactions t
+        LEFT JOIN app_bank_accounts a ON a.user_id=t.user_id AND a.id=t.account_id""").fetchall()
+    for row in rows:
+        original = row["amount_decimal"] if row["amount_decimal"] is not None else row["amount"]
+        value = amount_x100(original)
+        kind = classify(row["category"], None, value, row["name"], row["type"], row["subtype"])
+        execute(c, """UPDATE app_bank_transactions SET amount_x100=?,amount_decimal=?,activity_type=?
+            WHERE user_id=? AND id=?""", (value, as_text(value), kind, row["user_id"], row["id"]))
+
+
 M3_DDL = [
     """CREATE TABLE IF NOT EXISTS app_auth_tokens (
         token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
@@ -146,6 +195,12 @@ def _migrate(c, pg):
         for statement in M7_DDL:
             c.execute(statement)
         execute(c, "INSERT INTO app_schema_migrations(version,applied_at) VALUES (?,?)", (5, int(time.time())))
+    if 6 not in applied:
+        _add_columns(c, pg, P1_COLUMNS)
+        for statement in P1_DDL:
+            c.execute(statement)
+        _backfill_phase1(c)
+        execute(c, "INSERT INTO app_schema_migrations(version,applied_at) VALUES (?,?)", (6, int(time.time())))
 
 
 def _settings():

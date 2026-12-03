@@ -73,7 +73,7 @@ def run(base):
             tracking.get_by_label("Category name").fill("Browser groceries")
             tracking.get_by_role("button", name="Add category").click()
             expect(page.get_by_text("Category created.", exact=True)).to_be_visible()
-            tracking.get_by_label("Manual account").select_option(label="Browser test wallet (USD)")
+            tracking.get_by_role("combobox", name="Manual account", exact=True).select_option(label="Browser test wallet (USD)")
             # Minus indicator is read-only and changes when activity changes.
             assert tracking.locator("input[aria-label='Amount (no sign)']").count() == 1
             expect(tracking.locator("input[aria-label='Amount (no sign)']").locator("xpath=preceding-sibling::span")).to_have_text("−")

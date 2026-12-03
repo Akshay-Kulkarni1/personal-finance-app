@@ -8,6 +8,7 @@ export const NAV_TABS = [
   { href: "/", label: "Home", personal: true },
   { href: "/accounts", label: "Banks", personal: true },
   { href: "/activity", label: "Activity", personal: true },
+  { href: "/bills", label: "Bills", personal: true },
   { href: "/alerts", label: "Alerts", personal: false },
   { href: "/plan", label: "Plan", personal: false },
   { href: "/ask", label: "Ask", personal: false },

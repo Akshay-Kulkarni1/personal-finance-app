@@ -27,8 +27,8 @@ export function Nav() {
           <LogoMark size={30} />
           <span className="hidden sm:inline">Ahead</span>
         </Link>
-        <nav aria-label="Main" className="mx-auto min-w-0">
-          <ul className="flex gap-1 rounded-full bg-bg p-1">
+        <nav aria-label="Main" className="mx-auto min-w-0 overflow-x-auto">
+          <ul className="flex w-max gap-1 rounded-full bg-bg p-1">
             {visibleTabs(demoMode).map(({ href, label }) => {
               const active = href === "/" ? path === "/" : path.startsWith(href);
               return (

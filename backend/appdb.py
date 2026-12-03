@@ -127,6 +127,61 @@ P1_DDL = [
 ]
 
 
+# Phase 1 / Milestone 1 follow-up: preserve all existing manual accounts.
+# An explicit starting position avoids mislabeling the net change in entered
+# transactions as the account's complete balance.
+P1_BALANCE_COLUMNS = {"app_manual_accounts": {"opening_balance_x100": "BIGINT NOT NULL DEFAULT 0"}}
+
+
+# Phase 1 / Milestone 2: user-owned bill plans and *confirmation-only* history.
+# Calendar dates use ISO strings, amounts are fixed-point integers, and no
+# financial-account balances are affected by a bill confirmation.
+P1_BILL_DDL = [
+    """CREATE TABLE IF NOT EXISTS app_bills (
+        id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+        payee TEXT NOT NULL, amount_x100 BIGINT NOT NULL, currency TEXT NOT NULL,
+        first_due_date TEXT NOT NULL, frequency TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active', created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
+        UNIQUE(user_id,id))""",
+    "CREATE INDEX IF NOT EXISTS app_bills_user_status ON app_bills(user_id,status,first_due_date)",
+    """CREATE TABLE IF NOT EXISTS app_bill_occurrences (
+        user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+        bill_id TEXT NOT NULL, due_date TEXT NOT NULL, status TEXT NOT NULL,
+        paid_at BIGINT, paid_amount_x100 BIGINT, transaction_source TEXT, transaction_id TEXT,
+        updated_at BIGINT NOT NULL, PRIMARY KEY(user_id,bill_id,due_date),
+        FOREIGN KEY(user_id,bill_id) REFERENCES app_bills(user_id,id) ON DELETE CASCADE)""",
+    "CREATE INDEX IF NOT EXISTS app_bill_occurrences_window ON app_bill_occurrences(user_id,due_date)",
+    """CREATE UNIQUE INDEX IF NOT EXISTS app_bill_unique_link
+        ON app_bill_occurrences(user_id,transaction_source,transaction_id)
+        WHERE transaction_source IS NOT NULL AND transaction_id IS NOT NULL""",
+]
+
+
+# Phase 1 / Milestone 2 provider ingestion. Raw financial/credit reports and
+# credentials are deliberately never stored. Every source reference is scoped to
+# an authenticated Ahead user and a separately consented connection.
+P1_BILL_SOURCE_DDL = [
+    """CREATE TABLE IF NOT EXISTS app_bill_source_links (
+        id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL, external_id TEXT NOT NULL,
+        state TEXT NOT NULL, environment TEXT NOT NULL, consent_at BIGINT,
+        created_at BIGINT NOT NULL, last_success_at BIGINT, last_error TEXT,
+        profile_requested_at BIGINT,
+        UNIQUE(user_id,provider,external_id), UNIQUE(user_id,id))""",
+    "CREATE INDEX IF NOT EXISTS app_bill_source_links_user ON app_bill_source_links(user_id,provider)",
+    """CREATE TABLE IF NOT EXISTS app_bill_source_records (
+        id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+        source_link_id TEXT NOT NULL, provider TEXT NOT NULL, external_key TEXT NOT NULL,
+        kind TEXT NOT NULL, payee TEXT NOT NULL, account_label TEXT,
+        due_date TEXT, amount_x100 BIGINT, currency TEXT,
+        amount_role TEXT NOT NULL, statement_date TEXT, observed_at BIGINT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1, user_hidden INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(user_id,provider,external_key),
+        FOREIGN KEY(user_id,source_link_id) REFERENCES app_bill_source_links(user_id,id) ON DELETE CASCADE)""",
+    "CREATE INDEX IF NOT EXISTS app_bill_source_records_user ON app_bill_source_records(user_id,kind,due_date)",
+]
+
+
 def _backfill_phase1(c):
     """Reconcile existing Plaid rows from canonical decimal text, not SQL floats."""
     from money_tracking import amount_x100, as_text, classify
@@ -201,6 +256,17 @@ def _migrate(c, pg):
             c.execute(statement)
         _backfill_phase1(c)
         execute(c, "INSERT INTO app_schema_migrations(version,applied_at) VALUES (?,?)", (6, int(time.time())))
+    if 7 not in applied:
+        _add_columns(c, pg, P1_BALANCE_COLUMNS)
+        execute(c, "INSERT INTO app_schema_migrations(version,applied_at) VALUES (?,?)", (7, int(time.time())))
+    if 8 not in applied:
+        for statement in P1_BILL_DDL:
+            c.execute(statement)
+        execute(c, "INSERT INTO app_schema_migrations(version,applied_at) VALUES (?,?)", (8, int(time.time())))
+    if 9 not in applied:
+        for statement in P1_BILL_SOURCE_DDL:
+            c.execute(statement)
+        execute(c, "INSERT INTO app_schema_migrations(version,applied_at) VALUES (?,?)", (9, int(time.time())))
 
 
 def _settings():

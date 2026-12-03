@@ -417,6 +417,14 @@ def disconnect(body: ConnectionId, who=Depends(require)):
         conn, token = _get_owned_connection(c, who["id"], body.connection_id)
     _call("/item/remove", {"access_token": token})
     with appdb.connect() as c:
+        # Source records use user-owned link ids; clean the derived facts when
+        # the authoritative Plaid Item is revoked.
+        appdb.execute(c, """DELETE FROM app_bill_source_records WHERE user_id=? AND source_link_id IN
+            (SELECT id FROM app_bill_source_links WHERE user_id=? AND provider IN ('plaid_recurring','plaid_liabilities') AND external_id=?)""",
+            (who["id"], who["id"], body.connection_id))
+        appdb.execute(c, """DELETE FROM app_bill_source_links WHERE user_id=?
+            AND provider IN ('plaid_recurring','plaid_liabilities') AND external_id=?""",
+            (who["id"], body.connection_id))
         appdb.execute(c, "DELETE FROM app_bank_transactions WHERE connection_id=? AND user_id=?",(body.connection_id,who["id"]))
         appdb.execute(c, "DELETE FROM app_bank_accounts WHERE connection_id=? AND user_id=?",(body.connection_id,who["id"]))
         appdb.execute(c, "DELETE FROM app_bank_connections WHERE id=? AND user_id=?",(body.connection_id,who["id"]))

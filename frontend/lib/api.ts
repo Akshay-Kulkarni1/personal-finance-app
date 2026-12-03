@@ -113,13 +113,40 @@ export type UserSession = { id: string; current: boolean; created_at: number; ex
 export type BankConnection = { id: string; institution_id: string | null; institution_name: string | null; status: string; created_at: number; updated_at: number; last_synced_at: number | null; sync_status: string | null; next_sync_at: number | null; sync_error: string | null };
 export type BankAccount = { id: string; connection_id: string; name: string; mask: string | null; type: string | null; subtype: string | null; currency: string | null; current_balance: number | null; available_balance: number | null; updated_at: number };
 export type ActivityType = "income" | "spending" | "transfer" | "card_payment" | "loan_payment" | "refund" | "unclassified";
-export type TrackedAccount = { id: string; key: string; source: "bank" | "manual"; name: string; currency: string | null; mask?: string | null; subtype?: string | null; type?: string | null };
+export type TrackedAccount = { id: string; key: string; source: "bank" | "manual"; name: string; currency: string | null; mask?: string | null; subtype?: string | null; type?: string | null; opening_balance?: string; balance?: string; balance_basis?: "opening_plus_entries" };
 export type TrackedCategory = { id: string | null; key: string; source: "provider" | "custom"; name: string };
 export type TrackedTransaction = { id: string; source: "bank" | "manual"; account_id: string; account_key: string; account_name: string; date: string; amount: string; amount_x100: number; currency: string; name: string; merchant: string | null; category_id: string | null; category_key: string; category_name: string | null; activity_type: ActivityType; pending: number; provider_category: string | null; category_detail: string | null; pending_transaction_id: string | null; transfer_group_id: string | null };
 export type TrackingSummary = { currency: string; transactions: number; income: string; spending: string; refunds: string; net_spending: string; unclassified_inflows: string; pending_count: number };
 export type TrackingPage = { transactions: TrackedTransaction[]; summaries: TrackingSummary[]; next_offset: number | null; offset: number; limit: number; summary_scope: "posted_only" };
 export type TrackingFilters = { start_date?: string; end_date?: string; account?: string; category?: string; activity?: ActivityType | ""; currency?: string; limit?: number; offset?: number };
 export type ManualTransactionInput = { request_id: string; account_id: string; date: string; amount: string; name: string; merchant?: string | null; activity_type: ActivityType; category_id?: string | null };
+
+export type BillFrequency = "once" | "weekly" | "monthly" | "yearly";
+export type BillStatus = "active" | "archived";
+export type Bill = { id: string; payee: string; amount: string; currency: string; first_due_date: string; frequency: BillFrequency; notes: string; status: BillStatus; created_at: number; updated_at: number };
+export type BillDraft = Pick<Bill, "payee" | "amount" | "currency" | "first_due_date" | "frequency" | "notes">;
+export type BillOccurrence = { bill_id: string; payee: string; due_date: string; currency: string; amount: string; status: "overdue" | "due_today" | "upcoming" | "paid" | "skipped"; paid_at: number | null; paid_amount: string | null; transaction_key: string | null; link_missing: boolean };
+export type BillsPage = { bills: Bill[]; occurrences: BillOccurrence[]; from_date: string; through_date: string; limit: number; offset: number; next_offset: number | null; truncated: boolean; payments_enabled: false };
+export type BillUpcoming = { items: BillOccurrence[]; overdue: number; due_soon: number; truncated: boolean; payments_enabled: false };
+export type BillSettlement = { status: "paid" | "unpaid" | "skipped"; transaction_key?: string | null; paid_amount?: string | null };
+
+export type SourceBill = {
+  id: string; provider: "plaid_recurring" | "plaid_liabilities" | "utilityapi" | "spinwheel";
+  kind: "confirmed" | "predicted" | "incomplete"; payee: string; account_label: string | null;
+  due_date: string | null; amount: string | null; currency: string | null;
+  amount_role: string; statement_date: string | null; observed_at: number;
+  sandbox: boolean; last_success_at: number | null; last_error: string | null;
+};
+export type BillsSourceFeed = {
+  confirmed: SourceBill[]; predicted: SourceBill[]; incomplete: SourceBill[];
+  manual: {id: string;payee: string;amount: string;currency: string;due_date: string;frequency: string;source: string}[];
+  payments_enabled: false;
+};
+export type BillSourceConnection = {id: string; provider: string; state: string; environment: string; consent_at: number|null; created_at: number; last_success_at: number|null; last_error: string|null};
+export type BillsSourceOverview = {
+  connections: BillSourceConnection[]; bank_connections: {id: string;institution_name: string|null}[];
+  configured: {plaid: boolean;utilityapi: boolean;spinwheel: boolean}; payments_enabled: false;
+};
 
 export type BankTransaction = { id: string; account_id: string; date: string; amount: number; amount_decimal: string | null; currency: string | null; pending_transaction_id: string | null; name: string; merchant: string | null; category: string | null; pending: number };
 
@@ -163,8 +190,31 @@ export const api = {
   revokeSession: (session_id: string) => call<{ ok: boolean }>("/auth/sessions/revoke", { method: "POST", body: JSON.stringify({ session_id }) }),
   logout: () => call<{ ok: boolean }>("/auth/logout", { method: "POST" }),
   deleteAccount: (password: string, code?: string) => call<{ deleted: boolean }>("/auth/privacy/delete", { method: "POST", body: JSON.stringify({ password, code: code || null }) }),
+  billSources: () => call<BillsSourceOverview>("/bills/sources"),
+  billSourcesFeed: () => call<BillsSourceFeed>("/bills/sources/feed"),
+  plaidRecurringSync: (connection_id: string) => call<{synced:number}>("/bills/sources/plaid/recurring/sync", {method:"POST",body:JSON.stringify({connection_id})}),
+  plaidLiabilitiesSync: (connection_id: string) => call<{synced:number}>("/bills/sources/plaid/liabilities/sync", {method:"POST",body:JSON.stringify({connection_id})}),
+  plaidLiabilitiesConsent: (connection_id: string) => call<{link_token:string}>("/bills/sources/plaid/consent-link-token", {method:"POST",body:JSON.stringify({connection_id})}),
+  utilityAuthorizationForm: () => call<{connection_id:string;authorization_url:string}>("/bills/sources/utilityapi/authorization-form", {method:"POST"}),
+  utilitySync: (connection_id: string) => call<{synced:number}>("/bills/sources/utilityapi/sync", {method:"POST",body:JSON.stringify({connection_id})}),
+  spinwheelConnect: (phone_number:string,date_of_birth:string,consent:boolean) => call<{connection_id:string;verification_required:boolean}>("/bills/sources/spinwheel/connect",{method:"POST",body:JSON.stringify({phone_number,date_of_birth,consent})}),
+  spinwheelVerify: (connection_id:string,code:string) => call<{connected:boolean}>("/bills/sources/spinwheel/verify",{method:"POST",body:JSON.stringify({connection_id,code})}),
+  spinwheelProfile: (connection_id:string) => call<{synced:number}>("/bills/sources/spinwheel/profile",{method:"POST",body:JSON.stringify({connection_id})}),
+  spinwheelSync: (connection_id:string) => call<{synced:number}>("/bills/sources/spinwheel/sync",{method:"POST",body:JSON.stringify({connection_id})}),
+  removeBillSource: (connection_id:string) => call<{deleted:boolean}>("/bills/sources/"+encodeURIComponent(connection_id),{method:"DELETE"}),
+  bills: (filters: { from_date?: string; through_date?: string; include_archived?: boolean; as_of?: string; limit?: number; offset?: number } = {}) => {
+    const q = new URLSearchParams();
+    for (const [key, value] of Object.entries(filters)) if (value !== undefined) q.set(key, String(value));
+    return call<BillsPage>("/bills?" + q.toString());
+  },
+  upcomingBills: (as_of?: string) => call<BillUpcoming>("/bills/upcoming" + (as_of ? "?as_of=" + encodeURIComponent(as_of) : "")),
+  createBill: (body: BillDraft) => call<Bill>("/bills", { method: "POST", body: JSON.stringify(body) }),
+  updateBill: (id: string, patch: Partial<BillDraft> & { status?: BillStatus }) => call<Bill>("/bills/" + encodeURIComponent(id), { method: "PATCH", body: JSON.stringify(patch) }),
+  deleteBill: (id: string) => call<{ deleted: boolean }>("/bills/" + encodeURIComponent(id), { method: "DELETE" }),
+  setBillOccurrence: (id: string, due: string, change: BillSettlement) => call<{ status: string }>("/bills/" + encodeURIComponent(id) + "/occurrences/" + encodeURIComponent(due), { method: "PUT", body: JSON.stringify(change) }),
   trackedAccounts: () => call<{ accounts: TrackedAccount[] }>("/tracking/accounts"),
-  createManualAccount: (name: string, currency: string) => call<TrackedAccount>("/tracking/accounts", { method: "POST", body: JSON.stringify({ name, currency }) }),
+  createManualAccount: (name: string, currency: string, opening_balance = "0.00") => call<TrackedAccount>("/tracking/accounts", { method: "POST", body: JSON.stringify({ name, currency, opening_balance }) }),
+  updateManualOpeningBalance: (id: string, opening_balance: string) => call<{ updated: boolean; opening_balance: string }>("/tracking/accounts/" + encodeURIComponent(id), { method: "PATCH", body: JSON.stringify({ opening_balance }) }),
   deleteManualAccount: (id: string) => call("/tracking/accounts/" + encodeURIComponent(id), { method: "DELETE" }),
   trackedCategories: () => call<{ categories: TrackedCategory[] }>("/tracking/categories"),
   createCategory: (name: string) => call<TrackedCategory>("/tracking/categories", { method: "POST", body: JSON.stringify({ name }) }),

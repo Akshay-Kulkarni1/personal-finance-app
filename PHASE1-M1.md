@@ -90,3 +90,17 @@ Phase 0 verification remains available via `./scripts/verify-phase0-offline.sh` 
 - No automatic bank balance adjustment from manual entries, no FX conversion, no split transactions and no real-money movement. Imported bank balances are provider-reported and may be delayed.
 - Very large datasets and historic provider rows should be rehearsed in staging before applying migration 6; all additions are non-destructive, but a deployed DB always requires a backup and migration rehearsal.
 - Clean frontend/Chromium and PostgreSQL checks must be completed. Do not mark the Phase 0 pending checklist done until each hosted gate has evidence.
+
+## Follow-up: manual-entry sign UX and dashboard balances (additive migration 7)
+
+- Manual transaction forms now accept **unsigned magnitudes**; activity automatically maps expense to outgoing and income/refund to incoming. Card/loan payments and unclassified entries ask for direction explicitly. Paired transfers retain their dedicated flow, avoiding ambiguous standalone transfers. Existing signed API requests remain supported and validated for backward compatibility.
+- Manual accounts have an editable opening balance (independent of income and expense) and an exact calculated balance: opening balance plus *all* recorded account entries, including both legs of a paired transfer on their respective accounts. Existing manual accounts migrate to a zero opening balance without altering entries. Set their opening positions explicitly if they predate your tracking history.
+- Home displays manual balances in a separate section, never combines different currencies, and does not alter Plaid provider balances. Privacy export includes opening balances. Phase 0 hosted verification remains pending.
+- Run `npm run test:routes`, `npm run test:money`, `npm run lint`, `npm run build` and `python -m pytest -q tests` plus Activity/Home browser scenarios after application; do not merge before checks.
+
+## Final M1 follow-up: consistent money-direction presentation
+
+- Transaction history on **Home** and **Activity** once again shows `−` for money leaving and `+` for money arriving; negative cash movements use the existing red `act` color and incoming movements the existing green `good` color. Zero values stay neutral. Labels and signs remain readable without relying only on color.
+- Manual *new entry* and *edit* forms continue to accept **unsigned** magnitudes. The read-only red `−` or green `+` prefix is shown immediately before the amount input and derives from the selected activity/direction via the same helper that signs the API payload. Ambiguous payments still require the selected direction. The paired-transfer form shows an outgoing prefix and explains the matching incoming leg.
+- Income and expense summary figures use green/red by **financial meaning** (gross expense totals are positive magnitudes but represent outflows). Manual account and Plaid account **balances** remain neutral as positions rather than being incorrectly labeled as income or spending. No DB/API changes.
+- Check `npm run test:money`, `npm run test:routes`, `npm run lint`, `npm run build`, and `python -m pytest -q tests`, then exercise sign-prefix switching and Home/Activity colors in a real browser. The Phase 0 hosted checklist is still pending.

@@ -4,7 +4,7 @@
 
 **Project:** `ahead-upgrade-from-v4`  
 **Product:** Ahead  
-**Latest development milestone:** Phase 1 · Milestone 1 (unified income and expense tracking)
+**Latest development milestone:** Phase 1 · Milestone 2 (manual bills plus provider-backed bill discovery; sandbox verification pending)
 
 This development release preserves Phase 0 Milestones 1–8 and adds Phase 1 Milestone 1. **Development-stage only; not production-ready for real customer finances or money movement.**
 
@@ -89,3 +89,16 @@ The updated local backend suite passed **136 tests** and `verify-phase0-offline.
 The project owner confirmed the local Plaid Sandbox happy path (14 fictional accounts, balances/transactions, repeat sync, reconnect, disconnect and sign conversion). No Plaid credentials are included in this source release. Read `PHASE0-VERIFICATION-UPDATE.md` for the evidence and `PHASE0-PENDING.md` for production blockers such as signed webhooks, full Chromium testing, PostgreSQL staging and independent security review.
 
 Plaid Sandbox callback testing: when a public staging HTTPS `PLAID_WEBHOOK_URL` is configured, the Banks page provides **Register HTTPS webhook** (also for existing Items) and **Send test webhook** (Sandbox only). The latter only requests the event; receipt and processing require separate verification. Follow `PHASE0-VERIFICATION-UPDATE.md`.
+
+
+## Phase 1 Milestone 2 — Bills and due dates
+
+Signed-in personal accounts now have a **Bills** tab to track one-time and recurring
+bills, record paid/skipped status, and optionally link existing outgoing
+transactions. This is **tracking only**; Ahead does not pay bills or send
+notifications. See [PHASE1-M2.md](PHASE1-M2.md) for features, limitations,
+local checks, and the still-open Phase 0 release gates.
+
+## Phase 1 / M2 provider-backed billing extension
+
+The Bills page separates **Confirmed**, **Predicted**, and **Manual** views. The provider adapters use Plaid Recurring Transactions, Plaid Liabilities, UtilityAPI Accounting Billing Summaries, and Spinwheel debt profiles where the provider supplies an actual payable amount and due date. Additive migration 9 retains all existing bill schedules. See [PHASE1-M2.md](PHASE1-M2.md) for provider consent, configuration, API routes, tests and outstanding production checks. No actual bill payment can be initiated.

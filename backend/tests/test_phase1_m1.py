@@ -304,7 +304,103 @@ def test_additive_migration_preserves_old_transaction_and_is_repeatable(isolated
     with appdb.connect() as db:
         row = db.execute("SELECT amount_decimal,amount_x100,activity_type FROM app_bank_transactions WHERE id='t1'").fetchone()
         assert tuple(row) == ("-10.10",-1010,"spending")
-        assert [r["version"] for r in db.execute("SELECT version FROM app_schema_migrations")] == [1,2,3,4,5,6]
+        assert [r["version"] for r in db.execute("SELECT version FROM app_schema_migrations")] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
     appdb.initialize()
     with appdb.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM app_bank_transactions").fetchone()[0] == 1
+
+
+def test_manual_balance_opening_position_income_payments_and_paired_transfer(isolated):
+    """Balances include every signed entry, not merely cash-flow classifications."""
+    with TestClient(main.app) as c:
+        register(c, "balances")
+        one = c.post("/tracking/accounts", json={"name": "Cash", "currency": "USD", "opening_balance": "1000.00"})
+        assert one.status_code == 201, one.text
+        cash = one.json()["id"]
+        savings = create_account(c, "Savings")
+        overdrawn = c.post("/tracking/accounts", json={"name": "Overdraft", "opening_balance": "-1.05"})
+        assert overdrawn.status_code == 201, overdrawn.text
+        overdraft_id = overdrawn.json()["id"]
+        assert create_tx(c, cash, "50.01", "income").status_code == 201
+        assert create_tx(c, cash, "-20.02", "spending").status_code == 201
+        assert create_tx(c, cash, "10.00", "refund").status_code == 201
+        assert create_tx(c, cash, "-5.00", "card_payment").status_code == 201
+        assert create_tx(c, cash, "-2.00", "loan_payment").status_code == 201
+        transfer = c.post("/tracking/transfers", json={"request_id": str(uuid.uuid4()),
+            "from_account_id": cash, "to_account_id": savings,
+            "amount": "125.00", "date": "2026-11-15", "name": "Savings"})
+        assert transfer.status_code == 201, transfer.text
+        data = {a["id"]: a for a in c.get("/tracking/accounts").json()["accounts"] if a["source"] == "manual"}
+        assert data[cash]["opening_balance"] == "1000.00"
+        assert data[cash]["balance"] == "907.99"  # 1000+50.01-20.02+10-5-2-125
+        assert data[savings]["balance"] == "125.00"
+        assert data[overdraft_id]["balance"] == "-1.05"
+        assert data[cash]["balance_basis"] == "opening_plus_entries"
+        # Moving money across owned accounts must not change combined tracked value.
+        assert amount_x100(data[cash]["balance"]) + amount_x100(data[savings]["balance"]) == 103299
+        assert c.patch(f"/tracking/accounts/{cash}", json={"opening_balance": "1500.00"}).status_code == 200
+        changed = {a["id"]: a for a in c.get("/tracking/accounts").json()["accounts"]}
+        assert changed[cash]["balance"] == "1407.99"
+        assert feed(c)["summaries"][0]["income"] == "50.01"  # opening not counted as income
+        export = c.post("/auth/privacy/export", json={"password": PASS})
+        assert export.status_code == 200
+        assert {a["id"]: a["opening_balance_x100"] for a in export.json()["manual_accounts"]}[cash] == 150000
+        assert c.delete("/tracking/transfers/" + transfer.json()["transfer_id"]).status_code == 200
+        result = {a["id"]: a for a in c.get("/tracking/accounts").json()["accounts"]}
+        assert result[cash]["balance"] == "1532.99" and result[savings]["balance"] == "0.00"
+
+
+def test_opening_balance_validation_isolation_and_legacy_default(isolated):
+    with TestClient(main.app) as alice, TestClient(main.app) as bob:
+        register(alice, "opening-a")
+        register(bob, "opening-b")
+        account = create_account(alice)
+        assert alice.get("/tracking/accounts").json()["accounts"][0]["opening_balance"] == "0.00"
+        assert bob.patch(f"/tracking/accounts/{account}",json={"opening_balance": "75.00"}).status_code == 404
+        assert bob.get("/tracking/accounts").json()["accounts"] == []
+        assert alice.patch(f"/tracking/accounts/{account}",json={"opening_balance": "-0.01"}).status_code == 200
+        assert alice.get("/tracking/accounts").json()["accounts"][0]["balance"] == "-0.01"
+        for invalid in ["nan", "1e3", "0.001", "99.999", "--10", "99999999999999999999999"]:
+            assert alice.patch(f"/tracking/accounts/{account}",json={"opening_balance": invalid}).status_code == 422, invalid
+        assert alice.post("/tracking/accounts",json={"name": "Invalid", "opening_balance": "-0.0001"}).status_code == 422
+        assert alice.get("/tracking/accounts").json()["accounts"][0]["balance"] == "-0.01"
+        alice.headers.pop("X-CSRF-Token")
+        assert alice.patch(f"/tracking/accounts/{account}",json={"opening_balance": "1.00"}).status_code == 403
+        # Both the new column and migration marker survive an idempotent reinitialize.
+        with appdb.connect() as db:
+            assert db.execute("SELECT opening_balance_x100 FROM app_manual_accounts WHERE id=?", (account,)).fetchone()[0] == -1
+            assert [r[0] for r in db.execute("SELECT version FROM app_schema_migrations ORDER BY version")] == list(range(1,10))
+
+
+def test_v7_migration_keeps_existing_manual_entries_and_assumes_zero_opening(isolated):
+    """Upgrade a genuine v6-shaped database without deleting manual activity."""
+    path = appdb._settings()[1]
+    with sqlite3.connect(path) as db:
+        db.row_factory = sqlite3.Row
+        for statement in appdb.DDL:
+            db.execute(statement)
+        appdb._add_columns(db, False, appdb.M2_COLUMNS)
+        appdb._add_columns(db, False, appdb.M3_COLUMNS)
+        for statement in appdb.M3_DDL:
+            db.execute(statement)
+        for statement in appdb.M6_DDL:
+            db.execute(statement)
+        appdb._add_columns(db, False, appdb.M7_COLUMNS)
+        for statement in appdb.M7_DDL:
+            db.execute(statement)
+        appdb._add_columns(db, False, appdb.P1_COLUMNS)
+        for statement in appdb.P1_DDL:
+            db.execute(statement)
+        db.executemany("INSERT INTO app_schema_migrations VALUES (?,0)", [(i,) for i in range(1,7)])
+        db.execute("INSERT INTO app_users(id,email,password_hash,created_at) VALUES('existing','existing@example.test','hash',1)")
+        db.execute("""INSERT INTO app_manual_accounts(id,user_id,name,currency,created_at)
+            VALUES('wallet','existing','Cash wallet','USD',1)""")
+        db.execute("""INSERT INTO app_manual_transactions
+            (id,user_id,request_id,account_id,date,amount_x100,currency,name,activity_type,created_at)
+            VALUES('entry','existing','request','wallet','2026-11-15',-155,'USD','Coffee','spending',1)""")
+    appdb.initialize()
+    with appdb.connect() as db:
+        account = db.execute("SELECT opening_balance_x100 FROM app_manual_accounts WHERE id='wallet'").fetchone()
+        assert account["opening_balance_x100"] == 0
+        assert db.execute("SELECT amount_x100 FROM app_manual_transactions WHERE id='entry'").fetchone()[0] == -155
+        assert db.execute("SELECT COUNT(*) FROM app_schema_migrations").fetchone()[0] == 9

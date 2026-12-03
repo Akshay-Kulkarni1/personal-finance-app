@@ -1,7 +1,9 @@
 "use client";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ArrowLeftRight, Check, ChevronLeft, ChevronRight, Pencil, Plus, RotateCcw, Trash2, X } from "lucide-react";
 import { api, type ActivityType, type TrackedAccount, type TrackedCategory, type TrackedTransaction, type TrackingFilters, type TrackingPage } from "@/lib/api";
+import { activityDirection, magnitude, needsDirection, signedAmount, signedOpeningBalance, type MoneyDirection } from "@/lib/manual-amount";
+import { cashFlow, cashFlowClass, expenseFlow, formatMoney as money } from "@/lib/money-presentation";
 
 const KINDS: { value: ActivityType; label: string }[] = [
   { value: "income", label: "Income" }, { value: "spending", label: "Expense" },
@@ -9,20 +11,35 @@ const KINDS: { value: ActivityType; label: string }[] = [
   { value: "loan_payment", label: "Loan payment" }, { value: "refund", label: "Refund" },
   { value: "unclassified", label: "Unclassified" },
 ];
+const MANUAL_KINDS = KINDS.filter(k => k.value !== "transfer");
 const kindLabel = (kind: ActivityType) => KINDS.find(x => x.value === kind)?.label ?? kind;
 const today = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
 };
-function money(amount: string, currency: string) {
-  // Never round transaction amounts through JS Number.
-  const negative = amount.startsWith("-");
-  const [whole, fraction = "00"] = (negative ? amount.slice(1) : amount).split(".");
-  return `${negative ? "−" : ""}${currency} ${whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",")}.${fraction.padEnd(2, "0")}`;
-}
 const inputClass = "w-full min-w-0 rounded-xl border border-line bg-white px-3 py-2.5 text-sm text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent-soft";
 const buttonClass = "inline-flex items-center justify-center gap-2 rounded-full bg-dark px-4 py-2.5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50";
 const subtleButton = "inline-flex items-center gap-1.5 rounded-full border border-line px-3 py-2 text-sm font-medium hover:bg-bg disabled:opacity-50";
+
+/** Magnitude-only entry: show the server's eventual sign, but don't make users type it. */
+function AmountInput({ label, value, onChange, flow, required = false, placeholder = "24.50" }: {
+  label: string; value: string; onChange: (next: string) => void;
+  flow: "in" | "out"; required?: boolean; placeholder?: string;
+}) {
+  const hintId = useId();
+  return <label className="block min-w-0 text-xs font-semibold">
+    {label}
+    <span className="mt-1 flex min-w-0 items-stretch">
+      <span aria-hidden="true" className={`flex w-11 shrink-0 items-center justify-center rounded-l-xl border border-r-0 border-line text-lg font-bold ${flow === "out" ? "bg-act-soft text-act" : "bg-good-soft text-good"}`}>
+        {flow === "out" ? "−" : "+"}
+      </span>
+      <input aria-label={label} aria-describedby={hintId} required={required} inputMode="decimal"
+        className={inputClass + " rounded-l-none"} value={value} onChange={e => onChange(e.target.value)}
+        placeholder={placeholder} maxLength={22} />
+    </span>
+    <span id={hintId} className="sr-only">{flow === "out" ? "Money out; the minus sign is applied automatically." : "Money in; the plus sign is applied automatically."}</span>
+  </label>;
+}
 
 /** A response is displayable only for the filters and refresh generation that requested it. */
 type ActivityResponse = { requestKey: string; data: TrackingPage | null; error: string };
@@ -33,7 +50,8 @@ function TransactionEditor({ row, categories, onDone, onError }: {
   const [activity, setActivity] = useState<ActivityType>(row.activity_type);
   const [category, setCategory] = useState(row.category_id ?? (row.source === "bank" && row.category_key.startsWith("provider:") ? "provider" : ""));
   const [name, setName] = useState(row.name);
-  const [amount, setAmount] = useState(row.amount);
+  const [amount, setAmount] = useState(magnitude(row.amount));
+  const [direction, setDirection] = useState<MoneyDirection>(row.amount.startsWith("-") ? "out" : "in");
   const [date, setDate] = useState(row.date);
   const [busy, setBusy] = useState(false);
   const custom = categories.filter(c => c.source === "custom");
@@ -46,7 +64,7 @@ function TransactionEditor({ row, categories, onDone, onError }: {
           activity_type: activity, category_id: category || null,
         });
       } else {
-        await api.editManualTransaction(row.id, { activity_type: activity, category_id: category || null, name, amount, date });
+        await api.editManualTransaction(row.id, { activity_type: activity, category_id: category || null, name, amount: signedAmount(amount, activity, direction), date });
       }
       onDone();
     } catch (e) { onError(e instanceof Error ? e.message : "Unable to save transaction"); }
@@ -72,14 +90,20 @@ function TransactionEditor({ row, categories, onDone, onError }: {
     <div className="grid gap-3 sm:grid-cols-2">
       {row.source === "manual" && <>
         <label className="text-xs font-semibold">Description<input className={inputClass + " mt-1"} value={name} onChange={e => setName(e.target.value)} maxLength={160} /></label>
-        <label className="text-xs font-semibold">Signed amount<input className={inputClass + " mt-1"} value={amount} onChange={e => setAmount(e.target.value)} inputMode="decimal" /></label>
+        <label className="text-xs font-semibold">Activity
+          <select className={inputClass + " mt-1"} value={activity} onChange={e => setActivity(e.target.value as ActivityType)}>
+            {MANUAL_KINDS.map(k => <option key={k.value} value={k.value}>{k.label}</option>)}
+          </select>
+        </label>
+        {needsDirection(activity) && <label className="text-xs font-semibold">Money moved<select className={inputClass + " mt-1"} value={direction} onChange={e => setDirection(e.target.value as MoneyDirection)}><option value="out">Out of this account</option><option value="in">Into this account</option></select></label>}
+        <AmountInput label="Amount (no sign)" value={amount} onChange={setAmount} flow={activityDirection(activity, direction)} />
         <label className="text-xs font-semibold">Date<input className={inputClass + " mt-1"} type="date" value={date} onChange={e => setDate(e.target.value)} /></label>
       </>}
-      <label className="text-xs font-semibold">Activity
+      {row.source === "bank" && <label className="text-xs font-semibold">Activity
         <select className={inputClass + " mt-1"} value={activity} onChange={e => setActivity(e.target.value as ActivityType)}>
           {KINDS.map(k => <option key={k.value} value={k.value}>{k.label}</option>)}
         </select>
-      </label>
+      </label>}
       <label className="text-xs font-semibold">Category
         <select className={inputClass + " mt-1"} value={category} onChange={e => setCategory(e.target.value)}>
           {row.source === "bank" && <option value="provider">Keep provider category</option>}
@@ -114,6 +138,11 @@ export default function ActivityPage() {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [newAccount, setNewAccount] = useState("");
   const [currency, setCurrency] = useState("USD");
+  const [openingAmount, setOpeningAmount] = useState("0.00");
+  const [openingPosition, setOpeningPosition] = useState<"held" | "owed">("held");
+  const [openingEditId, setOpeningEditId] = useState<string | null>(null);
+  const [editOpeningAmount, setEditOpeningAmount] = useState("");
+  const [editOpeningPosition, setEditOpeningPosition] = useState<"held" | "owed">("held");
   const [newCategory, setNewCategory] = useState("");
   const manualRequestId = useRef<string | null>(null);
   const transferRequestId = useRef<string | null>(null);
@@ -122,6 +151,7 @@ export default function ActivityPage() {
   const [manualAmount, setManualAmount] = useState("");
   const [manualName, setManualName] = useState("");
   const [manualType, setManualType] = useState<ActivityType>("spending");
+  const [manualDirection, setManualDirection] = useState<MoneyDirection>("out");
   const [manualCategory, setManualCategory] = useState("");
   const [transferFrom, setTransferFrom] = useState("");
   const [transferTo, setTransferTo] = useState("");
@@ -188,9 +218,9 @@ export default function ActivityPage() {
       {loading && <p role="status" className="text-sm text-muted">Loading summaries…</p>}
       {!loading && page?.summaries.length === 0 && <div className="card p-6 text-sm text-muted">No transactions match your filters. Add a manual entry or connect a bank to get started.</div>}
       {!loading && page?.summaries.map(s => <div key={s.currency} className="mb-3 grid gap-3 rounded-2xl bg-card p-5 shadow-sm sm:grid-cols-3">
-        <div><p className="text-xs font-semibold text-muted">Income · {s.currency}</p><p className="mt-1 text-2xl font-bold tabular-nums">{money(s.income,s.currency)}</p></div>
-        <div><p className="text-xs font-semibold text-muted">Expenses · {s.currency}</p><p className="mt-1 text-2xl font-bold tabular-nums">{money(s.spending,s.currency)}</p></div>
-        <div><p className="text-xs font-semibold text-muted">Net expenses after refunds · {s.currency}</p><p className="mt-1 text-2xl font-bold tabular-nums">{money(s.net_spending,s.currency)}</p></div>
+        <div><p className="text-xs font-semibold text-muted">Income · {s.currency}</p><p className={`mt-1 text-2xl font-bold tabular-nums ${cashFlowClass(cashFlow(s.income))}`}>{money(s.income,s.currency)}</p></div>
+        <div><p className="text-xs font-semibold text-muted">Expenses · {s.currency}</p><p className={`mt-1 text-2xl font-bold tabular-nums ${cashFlowClass(expenseFlow(s.spending))}`}>{money(s.spending,s.currency)}</p></div>
+        <div><p className="text-xs font-semibold text-muted">Net expenses after refunds · {s.currency}</p><p className={`mt-1 text-2xl font-bold tabular-nums ${cashFlowClass(expenseFlow(s.net_spending))}`}>{money(s.net_spending,s.currency)}</p></div>
         {(s.unclassified_inflows !== "0.00" || s.pending_count > 0) && <p className="text-xs text-muted sm:col-span-3">
           {s.unclassified_inflows !== "0.00" ? `${money(s.unclassified_inflows,s.currency)} incoming is not classified as income. ` : ""}
           {s.pending_count ? `${s.pending_count} pending transaction(s) are not included in totals.` : ""}
@@ -206,7 +236,8 @@ export default function ActivityPage() {
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1"><p className="font-semibold">{t.merchant || t.name}</p><p className="text-xs text-muted">{t.account_name} · {t.date} · {t.source === "bank" ? "Synced bank" : "Manual"} {t.pending ? "· Pending" : ""}</p>
             <p className="mt-1 text-xs text-muted">{kindLabel(t.activity_type)} · {t.category_name?.replace(/_/g," ") ?? "Uncategorized"}</p></div>
-          <div className="flex flex-col items-end gap-1"><span className="font-semibold tabular-nums">{money(t.amount,t.currency)}</span>
+          <div className="flex flex-col items-end gap-1"><span className={`font-semibold tabular-nums ${cashFlowClass(cashFlow(t.amount))}`}>{money(t.amount,t.currency,true)}</span>
+            <span className="text-xs text-muted">{t.amount.startsWith("-") ? "Money out" : "Money in"}</span>
             <button type="button" className="inline-flex items-center gap-1 text-xs font-medium text-accent" aria-expanded={expanded === `${t.source}:${t.id}`} onClick={() => setExpanded(expanded === `${t.source}:${t.id}` ? null : `${t.source}:${t.id}`)}><Pencil size={12} /> Edit</button></div>
         </div>
         {expanded === `${t.source}:${t.id}` && <div className="mt-3"><TransactionEditor key={`${t.source}:${t.id}`} row={t} categories={categories} onDone={() => { setMessage("Transaction updated."); reload(); }} onError={setError} /></div>}
@@ -219,10 +250,23 @@ export default function ActivityPage() {
     <section className="grid gap-5 lg:grid-cols-2" aria-label="Manual financial tracking">
       <div className="card space-y-4 p-5 sm:p-6">
         <div><h2 className="text-lg font-bold">Manual accounts</h2><p className="text-xs text-muted">Keep cash or unlinked accounts in your feed without connecting a bank. They do not change provider-reported balances.</p></div>
-        {manualAccounts.length > 0 && <ul className="space-y-2 text-sm">{manualAccounts.map(a => <li key={a.id} className="flex items-center justify-between gap-2"><span>{a.name} · {a.currency}</span><button type="button" className="text-xs text-muted hover:text-act" title={`Delete ${a.name}`} aria-label={`Delete manual account ${a.name}`} disabled={working} onClick={() => { if (window.confirm(`Delete empty account ${a.name}? Entries must be removed first.`)) void act(() => api.deleteManualAccount(a.id),"Manual account removed."); }}><Trash2 size={15} /></button></li>)}</ul>}
-        <form className="space-y-3" onSubmit={e => { e.preventDefault(); void act(() => api.createManualAccount(newAccount,currency),"Manual account created.", () => setNewAccount("")); }}>
+        {manualAccounts.length > 0 && <ul className="space-y-3 text-sm">{manualAccounts.map(a => <li key={a.id} className="rounded-xl border border-line p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2"><div><p className="font-semibold">{a.name} · {a.currency}</p><p className="text-sm font-semibold tabular-nums">{money(a.balance ?? "0.00", a.currency ?? "USD")}</p><p className="text-xs text-muted">Opening balance {money(a.opening_balance ?? "0.00", a.currency ?? "USD")}, plus all recorded entries</p></div>
+          <div className="flex gap-3"><button type="button" className="text-xs font-semibold text-accent" disabled={working} onClick={() => { setOpeningEditId(a.id); setEditOpeningAmount(magnitude(a.opening_balance ?? "0.00")); setEditOpeningPosition((a.opening_balance ?? "0.00").startsWith("-") ? "owed" : "held"); }}>Edit opening balance</button>
+          <button type="button" className="text-xs text-muted hover:text-act" title={`Delete ${a.name}`} aria-label={`Delete manual account ${a.name}`} disabled={working} onClick={() => { if (window.confirm(`Delete empty account ${a.name}? Entries must be removed first.`)) void act(() => api.deleteManualAccount(a.id),"Manual account removed."); }}><Trash2 size={15} /></button></div></div>
+          {openingEditId === a.id && <form className="mt-3 space-y-2" onSubmit={e => { e.preventDefault(); void act(() => api.updateManualOpeningBalance(a.id, signedOpeningBalance(editOpeningAmount,editOpeningPosition)), "Opening balance updated.", () => setOpeningEditId(null)); }}>
+            <div className="grid grid-cols-2 gap-2"><label className="text-xs font-semibold">Opening amount<input required className={inputClass + " mt-1"} value={editOpeningAmount} inputMode="decimal" onChange={e => setEditOpeningAmount(e.target.value)} /></label>
+            <label className="text-xs font-semibold">Position<select className={inputClass + " mt-1"} value={editOpeningPosition} onChange={e => setEditOpeningPosition(e.target.value as "held" | "owed")}><option value="held">Money available</option><option value="owed">Overdrawn / owed</option></select></label></div>
+            <p className="text-xs text-muted">This adjusts only the opening balance, not transaction history or income totals.</p>
+            <div className="flex gap-2"><button type="submit" className={subtleButton} disabled={working}>Save opening balance</button><button type="button" className={subtleButton} onClick={() => setOpeningEditId(null)}>Cancel</button></div>
+          </form>}
+        </li>)}</ul>}
+        <form className="space-y-3" onSubmit={e => { e.preventDefault(); void act(() => api.createManualAccount(newAccount,currency,signedOpeningBalance(openingAmount,openingPosition)),"Manual account created.", () => { setNewAccount(""); setOpeningAmount("0.00"); setOpeningPosition("held"); }); }}>
           <label className="block text-xs font-semibold">Account name<input required maxLength={80} className={inputClass + " mt-1"} placeholder="Cash wallet" value={newAccount} onChange={e => setNewAccount(e.target.value)} /></label>
           <label className="block text-xs font-semibold">Currency<input required maxLength={3} pattern="[A-Z]{3}" className={inputClass + " mt-1"} value={currency} onChange={e => setCurrency(e.target.value.toUpperCase())} /></label>
+          <div className="grid grid-cols-2 gap-3"><label className="text-xs font-semibold">Opening amount<input required className={inputClass + " mt-1"} inputMode="decimal" placeholder="0.00" value={openingAmount} onChange={e => setOpeningAmount(e.target.value)} /></label>
+            <label className="text-xs font-semibold">Position<select className={inputClass + " mt-1"} value={openingPosition} onChange={e => setOpeningPosition(e.target.value as "held" | "owed")}><option value="held">Money available</option><option value="owed">Overdrawn / owed</option></select></label></div>
+          <p className="text-xs text-muted">Opening balance is not an income transaction. Existing accounts can be adjusted above.</p>
           <button type="submit" className={buttonClass} disabled={working}><Plus size={15} /> Add account</button>
         </form>
       </div>
@@ -238,14 +282,16 @@ export default function ActivityPage() {
         </form>
       </div>
       <div className="card space-y-4 p-5 sm:p-6">
-        <div><h2 className="text-lg font-bold">Record a transaction</h2><p className="text-xs text-muted">Use a negative amount for money leaving an account and a positive amount for incoming money. Choose the activity type.</p></div>
-        <form className="space-y-3" onSubmit={e => { e.preventDefault(); void act(() => api.createManualTransaction({ request_id: (manualRequestId.current ??= crypto.randomUUID()), account_id: manualAccount, date: manualDate, amount: manualAmount, name: manualName, category_id: manualCategory || null, activity_type: manualType }),"Transaction recorded.", () => { manualRequestId.current = null; setManualAmount(""); setManualName(""); }); }}>
+        <div><h2 className="text-lg font-bold">Record a transaction</h2><p className="text-xs text-muted">Enter the amount without a sign. Income and refunds add money; expenses subtract it. For payments and unclassified entries, choose the direction.</p></div>
+        <form className="space-y-3" onSubmit={e => { e.preventDefault(); void act(() => api.createManualTransaction({ request_id: (manualRequestId.current ??= crypto.randomUUID()), account_id: manualAccount, date: manualDate, amount: signedAmount(manualAmount,manualType,manualDirection), name: manualName, category_id: manualCategory || null, activity_type: manualType }),"Transaction recorded.", () => { manualRequestId.current = null; setManualAmount(""); setManualName(""); }); }}>
           <label className="block text-xs font-semibold">Manual account<select required className={inputClass + " mt-1"} value={manualAccount} onChange={e => { manualRequestId.current = null; setManualAccount(e.target.value); }}><option value="">Choose account</option>{manualAccounts.map(a => <option key={a.id} value={a.id}>{a.name} ({a.currency})</option>)}</select></label>
-          <div className="grid grid-cols-2 gap-3"><label className="text-xs font-semibold">Date<input className={inputClass + " mt-1"} required type="date" value={manualDate} onChange={e => { manualRequestId.current = null; setManualDate(e.target.value); }} /></label>
-            <label className="text-xs font-semibold">Signed amount<input className={inputClass + " mt-1"} required placeholder="-24.50" inputMode="decimal" value={manualAmount} onChange={e => { manualRequestId.current = null; setManualAmount(e.target.value); }} /></label></div>
-          <label className="block text-xs font-semibold">Description<input className={inputClass + " mt-1"} required maxLength={160} placeholder="Monthly salary, groceries…" value={manualName} onChange={e => { manualRequestId.current = null; setManualName(e.target.value); }} /></label>
-          <div className="grid grid-cols-2 gap-3"><label className="text-xs font-semibold">Activity<select className={inputClass + " mt-1"} value={manualType} onChange={e => { manualRequestId.current = null; setManualType(e.target.value as ActivityType); }}>{KINDS.map(k => <option key={k.value} value={k.value}>{k.label}</option>)}</select></label>
+          <div className="grid grid-cols-2 gap-3"><label className="text-xs font-semibold">Activity<select className={inputClass + " mt-1"} value={manualType} onChange={e => { manualRequestId.current = null; setManualType(e.target.value as ActivityType); }}>{MANUAL_KINDS.map(k => <option key={k.value} value={k.value}>{k.label}</option>)}</select></label>
             <label className="text-xs font-semibold">Category<select className={inputClass + " mt-1"} value={manualCategory} onChange={e => { manualRequestId.current = null; setManualCategory(e.target.value); }}><option value="">Uncategorized</option>{customCategories.map(c => <option key={c.key} value={c.id ?? ""}>{c.name}</option>)}</select></label></div>
+          {needsDirection(manualType) && <label className="block text-xs font-semibold">Money moved<select className={inputClass + " mt-1"} value={manualDirection} onChange={e => { manualRequestId.current = null; setManualDirection(e.target.value as MoneyDirection); }}><option value="out">Out of this account</option><option value="in">Into this account</option></select></label>}
+          <div className="grid grid-cols-2 gap-3"><label className="text-xs font-semibold">Date<input className={inputClass + " mt-1"} required type="date" value={manualDate} onChange={e => { manualRequestId.current = null; setManualDate(e.target.value); }} /></label>
+            <AmountInput label="Amount (no sign)" required value={manualAmount} onChange={next => { manualRequestId.current = null; setManualAmount(next); }} flow={activityDirection(manualType, manualDirection)} /></div>
+          <label className="block text-xs font-semibold">Description<input className={inputClass + " mt-1"} required maxLength={160} placeholder="Monthly salary, groceries…" value={manualName} onChange={e => { manualRequestId.current = null; setManualName(e.target.value); }} /></label>
+          <p className="text-xs text-muted">{manualType === "income" || manualType === "refund" ? "This adds to the account balance." : manualType === "spending" ? "This subtracts from the account balance." : manualDirection === "out" ? "This subtracts from the selected account." : "This adds to the selected account."} Internal transfers should be recorded using the paired transfer form.</p>
           <button type="submit" className={buttonClass} disabled={working || !manualAccounts.length}><Plus size={15} /> Record transaction</button>
         </form>
       </div>
@@ -255,7 +301,8 @@ export default function ActivityPage() {
           <label className="block text-xs font-semibold">From account<select required className={inputClass + " mt-1"} value={transferFrom} onChange={e => { transferRequestId.current = null; setTransferFrom(e.target.value); }}><option value="">Choose account</option>{manualAccounts.map(a => <option key={a.id} value={a.id}>{a.name} · {a.currency}</option>)}</select></label>
           <label className="block text-xs font-semibold">To account<select required className={inputClass + " mt-1"} value={transferTo} onChange={e => { transferRequestId.current = null; setTransferTo(e.target.value); }}><option value="">Choose account</option>{manualAccounts.map(a => <option key={a.id} value={a.id}>{a.name} · {a.currency}</option>)}</select></label>
           <div className="grid grid-cols-2 gap-3"><label className="text-xs font-semibold">Date<input required type="date" className={inputClass + " mt-1"} value={transferDate} onChange={e => { transferRequestId.current = null; setTransferDate(e.target.value); }} /></label>
-            <label className="text-xs font-semibold">Positive amount<input required inputMode="decimal" className={inputClass + " mt-1"} value={transferAmount} onChange={e => { transferRequestId.current = null; setTransferAmount(e.target.value); }} placeholder="250.00" /></label></div>
+            <AmountInput label="Positive amount" required value={transferAmount} onChange={next => { transferRequestId.current = null; setTransferAmount(next); }} flow="out" placeholder="250.00" /></div>
+          <p className="text-xs text-muted"><span className="font-semibold text-act">− From account</span> · <span className="font-semibold text-good">+ To account</span> · Neither leg is counted as income or spending.</p>
           <label className="block text-xs font-semibold">Description<input required maxLength={160} className={inputClass + " mt-1"} value={transferName} onChange={e => { transferRequestId.current = null; setTransferName(e.target.value); }} /></label>
           <button type="submit" className={buttonClass} disabled={working || manualAccounts.length < 2}><ArrowLeftRight size={16} /> Record both sides</button>
         </form>}

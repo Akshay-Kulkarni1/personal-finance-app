@@ -5,7 +5,7 @@ import { authRedirect, visibleTabs, PERSONAL_PATHS } from "../lib/route-access.t
 
 test("every personal navigation tab is accessible to a signed-in non-demo user", () => {
   const visible = visibleTabs(false);
-  assert.deepEqual(visible.map(tab => tab.href), ["/", "/accounts", "/activity"]);
+  assert.deepEqual(visible.map(tab => tab.href), ["/", "/accounts", "/activity", "/bills"]);
   for (const tab of visible) {
     assert.equal(authRedirect(tab.href, true, false), null, `Broken navigation: ${tab.href}`);
     assert.ok(PERSONAL_PATHS.includes(tab.href), `Personal route not allowlisted: ${tab.href}`);
@@ -35,4 +35,10 @@ test("public authentication routes and signed-in login redirect are unchanged", 
     assert.equal(authRedirect(path, true, false), path === "/login" ? "/" : null);
   }
   assert.equal(authRedirect("/", false, false), "/login");
+});
+
+test("Bills remains accessible to non-demo users and not to anonymous visitors", () => {
+  assert.equal(authRedirect("/bills", true, false), null);
+  assert.equal(authRedirect("/bills", false, false), "/login");
+  assert.ok(visibleTabs(false).some(tab => tab.href === "/bills"));
 });

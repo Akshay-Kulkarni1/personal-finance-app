@@ -26,6 +26,11 @@ CURRENCY = re.compile(r"^[A-Z]{3}$")
 class NewAccount(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     currency: str = Field(default="USD", pattern=r"^[A-Z]{3}$")
+    opening_balance: str = Field(default="0.00", min_length=1, max_length=32)
+
+
+class OpeningBalanceEdit(BaseModel):
+    opening_balance: str = Field(min_length=1, max_length=32)
 
 
 class CategoryName(BaseModel):
@@ -85,6 +90,16 @@ def _money(value, *, positive=False):
     return units
 
 
+def _opening_balance(value):
+    # Unlike a transaction, an opening balance may be zero or overdrawn.
+    if not isinstance(value, str) or not re.fullmatch(r"[+-]?\d+(?:\.\d{1,2})?", value):
+        raise HTTPException(422, "Enter an exact opening balance, such as 250.00 or -25.00")
+    try:
+        return amount_x100(value)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 def _check_kind(kind, amount):
     if kind == "spending" and amount >= 0:
         raise HTTPException(422, "Spending must be an outgoing (negative) amount")
@@ -114,21 +129,42 @@ def accounts(who=Depends(require)):
     with appdb.connect() as c:
         bank = appdb.execute(c, """SELECT id,name,currency,type,subtype,mask FROM app_bank_accounts
             WHERE user_id=? ORDER BY name,id""", (who["id"],)).fetchall()
-        manual = appdb.execute(c, """SELECT id,name,currency FROM app_manual_accounts
-            WHERE user_id=? ORDER BY name,id""", (who["id"],)).fetchall()
+        manual = appdb.execute(c, """SELECT a.id,a.name,a.currency,a.opening_balance_x100,
+                COALESCE(SUM(t.amount_x100),0) AS activity_x100
+            FROM app_manual_accounts a
+            LEFT JOIN app_manual_transactions t ON t.user_id=a.user_id AND t.account_id=a.id
+            WHERE a.user_id=?
+            GROUP BY a.id,a.name,a.currency,a.opening_balance_x100
+            ORDER BY a.name,a.id""", (who["id"],)).fetchall()
     return {"accounts": [dict(r) | {"key": "bank:"+r["id"], "source": "bank"} for r in bank] +
-                        [dict(r) | {"key": "manual:"+r["id"], "source": "manual"} for r in manual]}
+                        [{"id": r["id"], "key": "manual:"+r["id"], "source": "manual",
+                          "name": r["name"], "currency": r["currency"],
+                          "opening_balance": as_text(r["opening_balance_x100"]),
+                          "balance": as_text(r["opening_balance_x100"] + r["activity_x100"]),
+                          "balance_basis": "opening_plus_entries"} for r in manual]}
 
 
 @router.post("/accounts", status_code=201)
 def create_account(body: NewAccount, who=Depends(require)):
     uid, account_id = who["id"], str(uuid.uuid4())
+    opening = _opening_balance(body.opening_balance)
     with appdb.connect() as c:
         appdb.execute(c, """INSERT INTO app_manual_accounts
-            (id,user_id,name,currency,created_at) VALUES (?,?,?,?,?)""",
-            (account_id, uid, _label(body.name, 80), body.currency, int(time.time())))
+            (id,user_id,name,currency,opening_balance_x100,created_at) VALUES (?,?,?,?,?,?)""",
+            (account_id, uid, _label(body.name, 80), body.currency, opening, int(time.time())))
     return {"id": account_id, "key": "manual:"+account_id, "name": body.name.strip(),
-            "currency": body.currency, "source": "manual"}
+            "currency": body.currency, "source": "manual", "opening_balance": as_text(opening),
+            "balance": as_text(opening), "balance_basis": "opening_plus_entries"}
+
+
+@router.patch("/accounts/{account_id}")
+def update_opening_balance(account_id: str, body: OpeningBalanceEdit, who=Depends(require)):
+    amount = _opening_balance(body.opening_balance)
+    with appdb.connect() as c:
+        _account_owned(c,who["id"],account_id)
+        appdb.execute(c, """UPDATE app_manual_accounts SET opening_balance_x100=?
+            WHERE id=? AND user_id=?""", (amount,account_id,who["id"]))
+    return {"updated": True, "opening_balance": as_text(amount)}
 
 
 @router.delete("/accounts/{account_id}")

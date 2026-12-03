@@ -230,13 +230,13 @@ def test_m7_migration_adds_indexes_and_preserves_existing_data(isolated):
         c.execute("INSERT INTO app_users(id,email,password_hash,created_at) VALUES ('keep','keep@example.test','unused',1)")
     appdb.initialize()
     with appdb.connect() as c:
-        assert [r['version'] for r in appdb.execute(c,'SELECT version FROM app_schema_migrations ORDER BY version')]==[1,2,3,4,5]
+        assert [r['version'] for r in appdb.execute(c,'SELECT version FROM app_schema_migrations ORDER BY version')]==[1, 2, 3, 4, 5, 6, 7, 8, 9]
         assert appdb.execute(c,"SELECT email FROM app_users WHERE id='keep'").fetchone()['email']=='keep@example.test'
         indexes={r['name'] for r in c.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
         assert 'app_auth_tokens_expiry' in indexes
     appdb.initialize()
     with appdb.connect() as c:
-        assert appdb.execute(c,'SELECT COUNT(*) AS n FROM app_schema_migrations').fetchone()['n']==5
+        assert appdb.execute(c,'SELECT COUNT(*) AS n FROM app_schema_migrations').fetchone()['n']==9
 
 
 def test_credential_free_staging_requires_explicit_disabled_banking(isolated, monkeypatch):

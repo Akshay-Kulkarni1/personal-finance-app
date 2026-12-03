@@ -2,6 +2,7 @@
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { api, setCsrfToken, type User, type MfaChallenge, type AuthResponse } from "./api";
+import { authRedirect } from "./route-access";
 
 type Auth = {
   user: User | null;
@@ -13,8 +14,6 @@ type Auth = {
   signOut: () => Promise<void>;
 };
 const Context = createContext<Auth | null>(null);
-const PUBLIC_PATHS = ["/login", "/forgot-password", "/reset-password", "/verify-email"];
-const PERSONAL_PATHS = ["/", "/accounts", "/settings/security", "/settings/privacy"];
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
@@ -67,14 +66,11 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   const { user, loading, demoMode } = useAuth();
   const path = usePathname();
   const router = useRouter();
+  const redirectTo = authRedirect(path, Boolean(user), demoMode);
   useEffect(() => {
-    if (loading) return;
-    if (!user && !PUBLIC_PATHS.includes(path)) router.replace("/login");
-    if (user && path === "/login") router.replace("/");
-    if (user && !demoMode && !PUBLIC_PATHS.includes(path) && !PERSONAL_PATHS.includes(path)) router.replace("/");
-  }, [user, loading, demoMode, path, router]);
+    if (!loading && redirectTo) router.replace(redirectTo);
+  }, [loading, redirectTo, router]);
   if (loading) return <div className="mx-auto max-w-lg p-12 text-center text-muted">Loading Ahead…</div>;
-  if (!user && !PUBLIC_PATHS.includes(path)) return null;
-  if (user && !demoMode && ![...PERSONAL_PATHS, ...PUBLIC_PATHS].includes(path)) return null;
+  if (redirectTo) return null;
   return <>{children}</>;
 }

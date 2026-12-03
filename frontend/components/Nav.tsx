@@ -6,14 +6,7 @@ import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import { useStore } from "@/lib/store";
 import { useAuth } from "@/lib/auth";
-
-const TABS = [
-  { href: "/", label: "Home" },
-  { href: "/accounts", label: "Banks" },
-  { href: "/alerts", label: "Alerts" },
-  { href: "/plan", label: "Plan" },
-  { href: "/ask", label: "Ask" },
-];
+import { visibleTabs } from "@/lib/route-access";
 
 export function Nav() {
   const path = usePathname();
@@ -34,9 +27,9 @@ export function Nav() {
           <LogoMark size={30} />
           <span className="hidden sm:inline">Ahead</span>
         </Link>
-        <nav aria-label="Main" className="mx-auto min-w-0">
-          <ul className="flex gap-1 rounded-full bg-bg p-1">
-            {TABS.filter(({ href }) => demoMode || href === "/" || href === "/accounts").map(({ href, label }) => {
+        <nav aria-label="Main" className="mx-auto min-w-0 overflow-x-auto">
+          <ul className="flex w-max gap-1 rounded-full bg-bg p-1">
+            {visibleTabs(demoMode).map(({ href, label }) => {
               const active = href === "/" ? path === "/" : path.startsWith(href);
               return (
                 <li key={href}>

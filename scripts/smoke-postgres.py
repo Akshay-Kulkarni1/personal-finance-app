@@ -64,7 +64,7 @@ def acceptance():
     appdb.initialize()
     with appdb.connect() as c:
         versions = [r["version"] for r in appdb.execute(c, "SELECT version FROM app_schema_migrations ORDER BY version")]
-        assert versions == [1, 2, 3, 4, 5], versions
+        assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9], versions
         old = appdb.execute(c, "SELECT email,email_verified_at FROM app_users WHERE id=?", ("old-user",)).fetchone()
         assert old["email"] == "existing@example.test" and old["email_verified_at"] is None
         old_session = appdb.execute(c, "SELECT id FROM app_sessions WHERE user_id=?", ("old-user",)).fetchone()
@@ -112,6 +112,20 @@ def acceptance():
         assert alice.get("/bank/connections").json()["connections"][0]["id"] == "pg-con-a"
         print("PASS: PostgreSQL-backed registration, cookies, financial data and two-user isolation")
 
+        # M2 user-owned bill rows: no leakage between tenants, no cash movement,
+        # FK cascade when the owner confirms account deletion.
+        due = "2026-12-15"
+        created = alice.post("/bills", json={"payee": "Test rent", "amount": "100.10",
+                       "currency": "USD", "first_due_date": due, "frequency": "monthly"})
+        assert created.status_code == 201, created.text
+        bill_id = created.json()["id"]
+        assert bob.get("/bills", params={"from_date": "2026-12-01", "through_date": "2026-12-31"}).json()["bills"] == []
+        assert bob.put(f"/bills/{bill_id}/occurrences/{due}", json={"status": "paid"}).status_code == 404
+        settled = alice.put(f"/bills/{bill_id}/occurrences/{due}", json={"status": "paid"})
+        assert settled.status_code == 200 and settled.json()["paid_amount"] == "100.10"
+        assert alice.get("/bank/transactions").json()["transactions"][0]["id"] == "pg-txn-a"
+        print("PASS: PostgreSQL bill migration, tenant isolation and non-moving settlement")
+
         # Removing an account without linked banks is forbidden. No real external
         # bank tokens have been exchanged and these test records stay in test DB.
         denied = alice.post("/auth/privacy/delete", json={"password": "PG-Only-Secure-Demo-Password_123"})
@@ -124,6 +138,8 @@ def acceptance():
         with appdb.connect() as c:
             assert not appdb.execute(c, "SELECT id FROM app_bank_accounts WHERE user_id=?", (a_id,)).fetchone()
             assert not appdb.execute(c, "SELECT id FROM app_bank_transactions WHERE user_id=?", (a_id,)).fetchone()
+            assert not appdb.execute(c, "SELECT id FROM app_bills WHERE user_id=?", (a_id,)).fetchone()
+            assert not appdb.execute(c, "SELECT bill_id FROM app_bill_occurrences WHERE user_id=?", (a_id,)).fetchone()
             assert appdb.execute(c, "SELECT id FROM app_users WHERE id=?", (b_id,)).fetchone()
         print("PASS: deletion cascades correctly in PostgreSQL and retains the other user's data")
 

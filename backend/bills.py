@@ -166,8 +166,11 @@ def _visible(c, uid, start, end, include_archived, limit, offset, as_of):
             if row["status"] == "archived" and record is None:
                 continue
             state = record["status"] if record else ("overdue" if due < today else "due_today" if due == today else "upcoming")
-            events.append({"bill_id": row["id"], "payee": row["payee"], "due_date": due_text,
-                           "currency": row["currency"], "amount": as_text(row["amount_x100"]),
+            events.append({"bill_id": row["id"],
+                           "payee": (record["payee_at_settlement"] if record and record["payee_at_settlement"] else row["payee"]),
+                           "due_date": due_text,
+                           "currency": row["currency"],
+                           "amount": as_text(record["expected_amount_x100"] if record and record["expected_amount_x100"] is not None else row["amount_x100"]),
                            "status": state, "paid_at": record["paid_at"] if record else None,
                            "paid_amount": as_text(record["paid_amount_x100"]) if record and record["paid_amount_x100"] is not None else None,
                            "transaction_key": (record["transaction_source"] + ":" + record["transaction_id"])
@@ -316,12 +319,17 @@ def set_occurrence(bill_id: str, due_date: date, body: BillSettlement, who=Depen
         now = int(time.time())
         try:
             appdb.execute(c, """INSERT INTO app_bill_occurrences
-                (user_id,bill_id,due_date,status,paid_at,paid_amount_x100,transaction_source,transaction_id,updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,bill_id,due_date) DO UPDATE SET
+                (user_id,bill_id,due_date,status,paid_at,paid_amount_x100,transaction_source,transaction_id,updated_at,
+                 expected_amount_x100,payee_at_settlement)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,bill_id,due_date) DO UPDATE SET
                 status=excluded.status,paid_at=excluded.paid_at,paid_amount_x100=excluded.paid_amount_x100,
                 transaction_source=excluded.transaction_source,transaction_id=excluded.transaction_id,
-                updated_at=excluded.updated_at""", (who["id"], bill_id, due_date.isoformat(), body.status,
-                    now if body.status == "paid" else None, paid_amount, source, tx_id, now))
+                updated_at=excluded.updated_at,
+                expected_amount_x100=COALESCE(app_bill_occurrences.expected_amount_x100,excluded.expected_amount_x100),
+                payee_at_settlement=COALESCE(app_bill_occurrences.payee_at_settlement,excluded.payee_at_settlement)""",
+                (who["id"], bill_id, due_date.isoformat(), body.status,
+                    now if body.status == "paid" else None, paid_amount, source, tx_id, now,
+                    bill["amount_x100"], bill["payee"]))
         except Exception as exc:
             # Transaction reuse cannot be confirmed as paying multiple bills.
             if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():

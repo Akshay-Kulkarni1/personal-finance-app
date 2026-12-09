@@ -9,7 +9,7 @@
     "lint": "eslint",
     "test:routes": "node --experimental-strip-types --test tests/route-access.test.mjs",
     "test:money": "node --experimental-strip-types --test tests/manual-amount.test.mjs tests/money-presentation.test.mjs",
-    "test:sources": "node --experimental-strip-types --test tests/spinwheel-phone.test.mjs"
+    "test:sources": "node --experimental-strip-types --test tests/spinwheel-phone.test.mjs tests/bill-source-state.test.mjs"
   },
   "dependencies": {
     "framer-motion": "^11.18.2",

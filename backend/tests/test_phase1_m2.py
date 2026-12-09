@@ -219,12 +219,12 @@ def test_migration_8_keeps_phase1_data(isolated, monkeypatch):
         db.execute("INSERT INTO app_manual_accounts(id,user_id,name,currency,created_at,opening_balance_x100) VALUES('acc','existing','Cash','USD',1,2500)")
     appdb.initialize()
     with appdb.connect() as c:
-        assert [r["version"] for r in appdb.execute(c,"SELECT version FROM app_schema_migrations ORDER BY version")] == list(range(1,10))
+        assert [r["version"] for r in appdb.execute(c,"SELECT version FROM app_schema_migrations ORDER BY version")] == list(range(1,12))
         assert appdb.execute(c,"SELECT opening_balance_x100 FROM app_manual_accounts WHERE id='acc'").fetchone()[0] == 2500
     appdb.INITIALIZED.discard(tuple(map(str, appdb._settings())))
     appdb.initialize()
     with appdb.connect() as c:
-        assert appdb.execute(c,"SELECT COUNT(*) AS n FROM app_schema_migrations").fetchone()["n"] == 9
+        assert appdb.execute(c,"SELECT COUNT(*) AS n FROM app_schema_migrations").fetchone()["n"] == 11
 
 
 def test_due_today_uses_user_local_date_and_home_preview(isolated):
@@ -244,3 +244,27 @@ def test_due_today_uses_user_local_date_and_home_preview(isolated):
         assert preview["due_soon"]==1 and preview["overdue"]==0
         assert settle(c, bill, target.isoformat()).status_code==200
         assert c.get("/bills/upcoming",params={"as_of":"2026-12-10"}).json()["items"]==[]
+
+
+def test_settlement_snapshot_survives_bill_amount_and_payee_edits(isolated):
+    with TestClient(main.app) as c:
+        register(c, "bill-settlement-snapshot@example.test")
+        bid = new_bill(c, payee="Original payee")
+        assert settle(c, bid, "2026-02-28", "paid").status_code == 200
+        assert settle(c, bid, "2026-03-31", "skipped").status_code == 200
+        response = c.patch(f"/bills/{bid}", json={"amount": "90.00", "payee": "Changed payee"})
+        assert response.status_code == 200, response.text
+        page = c.get("/bills", params={"from_date": "2026-02-01", "through_date": "2026-04-30"}).json()
+        events = {e["due_date"]: e for e in page["occurrences"] if e["bill_id"] == bid}
+        assert events["2026-02-28"]["amount"] == "75.25"
+        assert events["2026-03-31"]["amount"] == "75.25"
+        assert events["2026-02-28"]["payee"] == "Original payee"
+        assert events["2026-03-31"]["payee"] == "Original payee"
+        assert events["2026-02-28"]["paid_amount"] == "75.25"
+        # Unsettled future occurrences reflect the edited plan.
+        assert events["2026-04-30"]["amount"] == "90.00"
+        # Editing the payment confirmation itself does not silently resnapshot the plan.
+        assert settle(c, bid, "2026-02-28", "paid", paid_amount="76.00").status_code == 200
+        new_page = c.get("/bills", params={"from_date": "2026-02-01", "through_date": "2026-03-01"}).json()
+        past = next(e for e in new_page["occurrences"] if e["bill_id"] == bid)
+        assert past["amount"] == "75.25" and past["paid_amount"] == "76.00"

@@ -64,7 +64,15 @@ def acceptance():
     appdb.initialize()
     with appdb.connect() as c:
         versions = [r["version"] for r in appdb.execute(c, "SELECT version FROM app_schema_migrations ORDER BY version")]
-        assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9], versions
+        assert versions == list(range(1, 12)), versions
+        # Real PostgreSQL upgrade from an installed v2 schema, not just DDL parsing.
+        for table in ("app_utility_meter_collections", "app_utility_authorization_refs", "app_spinwheel_profile_quota",
+                      "app_utility_real_collection_quota", "app_utility_form_quota", "app_utility_real_service_claims"):
+            assert appdb.execute(c, "SELECT to_regclass(?) AS rel", (table,)).fetchone()["rel"] == table
+        columns = {r["column_name"] for r in appdb.execute(c, """SELECT column_name
+            FROM information_schema.columns WHERE table_schema=current_schema()
+            AND table_name='app_bill_occurrences'""").fetchall()}
+        assert {"expected_amount_x100", "payee_at_settlement"} <= columns
         old = appdb.execute(c, "SELECT email,email_verified_at FROM app_users WHERE id=?", ("old-user",)).fetchone()
         assert old["email"] == "existing@example.test" and old["email_verified_at"] is None
         old_session = appdb.execute(c, "SELECT id FROM app_sessions WHERE user_id=?", ("old-user",)).fetchone()

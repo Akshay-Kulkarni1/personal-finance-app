@@ -7,11 +7,13 @@ Amounts and dates are only confirmed when the provider explicitly reports both.
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+import hashlib
+import hmac
 import os
 import re
 import time
 import uuid
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
@@ -219,9 +221,11 @@ def _upsert_link(c, uid, provider, external_id, state, environment, consent_at=N
     return link_id
 
 
-def _save(c, uid, link, provider, records):
+def _save(c, uid, link, provider, records, retain_kinds=frozenset()):
     """Atomically replace a source's current observations; preserve hidden flags.
     Old snapshots are deactivated, not turned into paid/settled transactions.
+    A partial provider sync can retain last-good kinds without pretending they
+    were refreshed. Their observed_at remains unchanged for stale-data warnings.
     """
     keys = set()
     now = int(time.time())
@@ -247,7 +251,10 @@ def _save(c, uid, link, provider, records):
                            (uid, link)).fetchall()
     for row in stored:
         if row["external_key"] not in keys:
-            appdb.execute(c, "UPDATE app_bill_source_records SET active=0 WHERE id=? AND user_id=?", (row["id"], uid))
+            appdb.execute(c, """UPDATE app_bill_source_records SET active=0
+                WHERE id=? AND user_id=? AND kind NOT IN (""" +
+                (",".join("?" for _ in retain_kinds) or "''") + ")",
+                (row["id"], uid, *retain_kinds))
     appdb.execute(c, "UPDATE app_bill_source_links SET state='connected',last_success_at=?,last_error=NULL WHERE id=? AND user_id=?",
                   (now, link, uid))
     return len(keys)
@@ -376,7 +383,7 @@ def feed(who=Depends(require)):
             # `order` is chosen from fixed code literals, never a request value.
             result = appdb.execute(c, f"""SELECT r.id,r.provider,r.kind,r.payee,r.account_label,r.due_date,
                 r.amount_x100,r.currency,r.amount_role,r.statement_date,r.observed_at,r.active,
-                l.environment,l.last_success_at,l.last_error
+                l.environment,l.state AS source_state,l.last_success_at,l.last_error
                 FROM app_bill_source_records r JOIN app_bill_source_links l
                   ON l.id=r.source_link_id AND l.user_id=r.user_id
                 WHERE r.user_id=? AND r.kind=? AND r.active=1 AND r.user_hidden=0
@@ -458,6 +465,15 @@ def sync_plaid_liabilities(body: BankSource, who=Depends(require)):
 @router.post("/utilityapi/authorization-form", status_code=201)
 def utility_authorization_form(who=Depends(require)):
     """One provider-hosted form per user, not a user-supplied authorization UID."""
+    # At-most-once form creation per user per minute across API workers.
+    now = int(time.time())
+    with appdb.connect() as c:
+        acquired = appdb.execute(c, """INSERT INTO app_utility_form_quota (user_id,requested_at)
+            VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET requested_at=excluded.requested_at
+            WHERE app_utility_form_quota.requested_at<=? RETURNING requested_at""",
+            (who["id"], now, now - 60)).fetchone()
+        if acquired is None:
+            raise HTTPException(429, "A utility authorization form was requested recently. Try again shortly")
     data = _utility("POST", "/forms", {})
     form_id, url = str(data.get("uid") or ""), data.get("url")
     parsed = urlparse(url or "")
@@ -471,7 +487,240 @@ def utility_authorization_form(who=Depends(require)):
 
 
 class SourceLink(BaseModel):
-    connection_id: str
+    connection_id: str = Field(min_length=1, max_length=120)
+
+
+class UtilityCollectionRequest(SourceLink):
+    meter_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,120}$")
+    consent: bool
+
+
+def _utility_pages(path, key, params):
+    """Fetch complete provider results without following untrusted next URLs.
+
+    Every request is reconstructed against our fixed UtilityAPI host/path and
+    keeps the authorization filter. A malformed/repeated next token fails
+    before a partial dataset can replace an existing source snapshot.
+    """
+    results, seen = [], set()
+    query = dict(params)
+    for _ in range(20):
+        page = _utility("GET", path, params=query)
+        rows = page.get(key)
+        if not isinstance(rows, list):
+            raise HTTPException(502, "Unexpected UtilityAPI listing response")
+        results.extend(rows)
+        next_url = page.get("next")
+        if not next_url:
+            return results
+        parsed = urlparse(next_url)
+        if (parsed.scheme != "https" or parsed.netloc != "utilityapi.com"
+                or parsed.path != "/api/v2" + path or parsed.fragment):
+            raise HTTPException(502, "Unexpected UtilityAPI pagination link")
+        after = parse_qs(parsed.query).get("after", [])
+        if len(after) != 1 or not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", after[0]) or after[0] in seen:
+            raise HTTPException(502, "Unexpected UtilityAPI pagination token")
+        seen.add(after[0])
+        query["after"] = after[0]
+    raise HTTPException(503, "UtilityAPI listing exceeds safe page limit")
+
+
+def _utility_authorizations(link):
+    """Bind only provider-proven form authorizations to this Ahead connection.
+
+    Persist seen authorization UIDs so later provider form changes cannot
+    silently erase references needed during disconnect. Conflicts with another
+    user's or another link's earlier binding fail closed.
+    """
+    auths = _utility_pages("/authorizations", "authorizations", {"forms": link["external_id"], "limit": 100})
+    valid = []
+    for auth in auths:
+        if not isinstance(auth, dict) or auth.get("form_uid") != link["external_id"]:
+            raise HTTPException(502, "UtilityAPI returned an authorization outside this form")
+        ref = auth.get("uid")
+        if not isinstance(ref, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", ref):
+            raise HTTPException(502, "UtilityAPI returned an invalid authorization reference")
+        if not any(auth.get(k) for k in ("is_revoked", "is_declined", "is_expired")):
+            valid.append(auth)
+    with appdb.connect() as c:
+        for auth in auths:
+            ref = auth["uid"]
+            appdb.execute(c, """INSERT INTO app_utility_authorization_refs
+                (authorization_uid,user_id,source_link_id,discovered_at)
+                VALUES (?,?,?,?) ON CONFLICT(authorization_uid) DO NOTHING""",
+                (ref, link["user_id"], link["id"], int(time.time())))
+            owned = appdb.execute(c, """SELECT user_id,source_link_id FROM app_utility_authorization_refs
+                WHERE authorization_uid=?""", (ref,)).fetchone()
+            if not owned or owned["user_id"] != link["user_id"] or owned["source_link_id"] != link["id"]:
+                raise HTTPException(409, "Utility authorization already belongs to a different Ahead connection")
+    return valid
+
+
+def _utility_owned_meters(link):
+    """Discover per-form authorization meters and verify each meter at source.
+
+    Do not infer ownership from the global provider token or from a client UID.
+    The individual GET /meters/{uid} is authoritative for activation/count.
+    """
+    auths = _utility_authorizations(link)
+    result = []
+    for auth in auths:
+        meters = _utility_pages("/meters", "meters", {"authorizations": auth["uid"]})
+        for listed in meters:
+            meter_id = listed.get("uid") if isinstance(listed, dict) else None
+            if not isinstance(meter_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", meter_id):
+                raise HTTPException(502, "Invalid UtilityAPI meter reference")
+            detail = _utility("GET", f"/meters/{meter_id}")
+            if detail.get("authorization_uid") != auth["uid"] or detail.get("uid") != meter_id:
+                raise HTTPException(502, "UtilityAPI meter ownership changed; try again")
+            result.append((auth, detail))
+    return bool(auths), result
+
+
+def _utility_collection_state(meter, attempt):
+    count = meter.get("bill_count")
+    count = count if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else 0
+    if count > 0:
+        return "ready", count
+    if attempt and attempt["state"] == "uncertain":
+        return "needs_review", count
+    if meter.get("status") == "errored":
+        return "needs_review", count
+    if meter.get("is_activated") is True and meter.get("status") == "updated":
+        # Provider has completed work, but no bill records were collected.
+        return "empty", count
+    if attempt or meter.get("is_activated") is True or meter.get("status") in ("pending", "retrying"):
+        return "collecting", count
+    if meter.get("is_activated") is False:
+        return "needs_collection", count
+    return "needs_review", count
+
+
+@router.get("/utilityapi/status")
+def utility_status(connection_id: str, who=Depends(require)):
+    with appdb.connect() as c:
+        link = _owned(c, who["id"], connection_id, "utilityapi")
+    authorized, meters = _utility_owned_meters(link)
+    with appdb.connect() as c:
+        attempts = {r["meter_uid"]: r for r in appdb.execute(c,
+            "SELECT meter_uid,state FROM app_utility_meter_collections WHERE user_id=? AND source_link_id=?",
+            (who["id"], link["id"])).fetchall()}
+    status = []
+    for auth, meter in meters:
+        demo = auth.get("utility") == "DEMO" and auth.get("is_test") is True and meter.get("utility") == "DEMO"
+        state, count = _utility_collection_state(meter, attempts.get(meter["uid"]))
+        can_collect = (state == "needs_collection" and not meter.get("is_archived")
+                       and not meter.get("revoked") and not meter.get("is_stopped")
+                       and (demo or _utility_real_collection_enabled()))
+        status.append({"meter_id": meter["uid"], "utility": _label(meter.get("utility"), "Utility"),
+                       "demo": demo, "state": state, "bill_count": count,
+                       "can_collect": can_collect})
+    return {"authorized": authorized, "meters": status,
+            "real_collection_enabled": _utility_real_collection_enabled(),
+            "duration_months": 12}
+
+
+def _real_service_fingerprint(user_id, meter):
+    """Privacy-safe stable service identity; cannot retry after reconnect.
+
+    UtilityAPI meter UIDs can change when a new authorization is created.
+    Real collection refuses meters without a stable service identifier or
+    a persistent operator-managed HMAC key (never use process-random salt).
+    """
+    key = os.getenv("UTILITYAPI_REAL_METER_HMAC_KEY", "")
+    if len(key) < 32:
+        raise HTTPException(503, "Real utility collection requires a stable operator-managed service identity key")
+    base = meter.get("base") or {}
+    service_id = base.get("service_identifier") if isinstance(base, dict) else None
+    utility = meter.get("utility")
+    if not (isinstance(utility, str) and utility.strip() and
+            isinstance(service_id, str) and service_id.strip()):
+        raise HTTPException(409, "Real meter identity cannot be verified; operator review is required before collection")
+    value = "\x00".join((user_id, utility.strip(), service_id.strip())).encode("utf-8")
+    return hmac.new(key.encode("utf-8"), value, hashlib.sha256).hexdigest()
+
+
+def _utility_real_collection_enabled():
+    # Explicit operator enablement required in addition to user consent.
+    return (os.getenv("UTILITYAPI_ENABLE_REAL_COLLECTION", "false").lower() == "true"
+            and os.getenv("UTILITYAPI_REAL_COLLECTION_OPERATOR_APPROVED", "false").lower() == "true")
+
+
+@router.post("/utilityapi/collect-history")
+def utility_collect_history(body: UtilityCollectionRequest, who=Depends(require)):
+    """Server-verified, consented, durable at-most-once meter activation.
+
+    No automatic retry after a provider timeout: a billable request may have
+    succeeded upstream even if its response was lost. An operator must
+    reconcile uncertain requests with UtilityAPI before further collection.
+    """
+    if body.consent is not True:
+        raise HTTPException(422, "Explicit historical collection consent is required")
+    with appdb.connect() as c:
+        link = _owned(c, who["id"], body.connection_id, "utilityapi")
+    _, meters = _utility_owned_meters(link)
+    matching = [(auth, meter) for auth, meter in meters if meter["uid"] == body.meter_id]
+    if len(matching) != 1:
+        raise HTTPException(404, "Meter is not part of this Ahead utility connection")
+    auth, meter = matching[0]
+    demo = auth.get("utility") == "DEMO" and auth.get("is_test") is True and meter.get("utility") == "DEMO"
+    if not demo and not _utility_real_collection_enabled():
+        raise HTTPException(403, "Real utility collection is disabled by the operator")
+    if meter.get("is_archived") or meter.get("revoked") or meter.get("is_stopped"):
+        raise HTTPException(409, "Utility meter is not available for collection")
+    if meter.get("is_activated") is not False or meter.get("status") in ("pending", "retrying"):
+        raise HTTPException(409, "Meter has already been activated or collection is underway")
+
+    fingerprint = _real_service_fingerprint(who["id"], meter) if not demo else None
+    # Unique (source_link_id,meter_uid) gates duplicate submissions. Real
+    # collection also has a per-user 24-hour safety budget that survives
+    # reconnects; additional services need operator-supervised collection.
+    # Claims commit BEFORE provider POST; ambiguous outcomes are never retried.
+    now, claim = int(time.time()), str(uuid.uuid4())
+    with appdb.connect() as c:
+        if not demo:
+            quota = appdb.execute(c, """INSERT INTO app_utility_real_collection_quota
+                (user_id,requested_at,consent_at,consent_version)
+                VALUES (?,?,?,'utility-history-v1') ON CONFLICT(user_id) DO UPDATE SET
+                requested_at=excluded.requested_at,consent_at=excluded.consent_at,
+                consent_version=excluded.consent_version
+                WHERE app_utility_real_collection_quota.requested_at<=? RETURNING requested_at""",
+                (who["id"], now, now, now - 86400)).fetchone()
+            if quota is None:
+                raise HTTPException(429, "Real utility collection limited to one user request per 24 hours; contact support for additional meters")
+            claimed_service = appdb.execute(c, """INSERT INTO app_utility_real_service_claims
+                (user_id,service_hash,requested_at,consent_version)
+                VALUES (?,?,?,'utility-history-v1')
+                ON CONFLICT(user_id,service_hash) DO NOTHING RETURNING service_hash""",
+                (who["id"], fingerprint, now)).fetchone()
+            if claimed_service is None:
+                raise HTTPException(409, "Real utility history was already requested for this service; operator review required")
+        appdb.execute(c, """INSERT INTO app_utility_meter_collections
+            (id,user_id,source_link_id,authorization_uid,meter_uid,state,duration_months,
+             consent_at,requested_at,updated_at)
+            VALUES (?,?,?,?,?,'requesting',12,?,?,?)
+            ON CONFLICT(source_link_id,meter_uid) DO NOTHING""",
+            (claim, who["id"], link["id"], auth["uid"], body.meter_id, now, now, now))
+        stored = appdb.execute(c, """SELECT id FROM app_utility_meter_collections
+            WHERE user_id=? AND source_link_id=? AND meter_uid=?""",
+            (who["id"], link["id"], body.meter_id)).fetchone()
+        if not stored or stored["id"] != claim:
+            raise HTTPException(409, "Historical collection already requested for this meter")
+    try:
+        response = _utility("POST", "/meters/historical-collection",
+                            {"meters": [body.meter_id], "collection_duration": 12})
+        if response.get("success") is not True or response.get("meters") != [body.meter_id]:
+            raise HTTPException(502, "UtilityAPI collection response could not be verified")
+    except Exception:
+        # Unknown upstream outcome, even for timeouts/errors: do not retry.
+        with appdb.connect() as c:
+            appdb.execute(c, """UPDATE app_utility_meter_collections SET state='uncertain',updated_at=?
+                WHERE user_id=? AND id=?""", (int(time.time()), who["id"], claim))
+        raise
+    with appdb.connect() as c:
+        appdb.execute(c, """UPDATE app_utility_meter_collections SET state='accepted',updated_at=?
+            WHERE user_id=? AND id=?""", (int(time.time()), who["id"], claim))
+    return {"accepted": True, "demo": demo, "duration_months": 12}
 
 
 def _owned(c, uid, link_id, provider):
@@ -482,41 +731,88 @@ def _owned(c, uid, link_id, provider):
     return row
 
 
+def _utility_validate_history(bills, authorization_uid):
+    """Fail closed on missing/foreign authorization and meter ownership.
+
+    Listing filters are not a substitute for verifying every upstream object.
+    A single GET per distinct meter confirms the provider's authoritative
+    parent authorization; never infer this from the global API token.
+    """
+    checked = set()
+    for bill in bills:
+        if not isinstance(bill, dict) or not isinstance(bill.get("uid"), str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", bill["uid"]):
+            raise HTTPException(502, "UtilityAPI returned a malformed bill")
+        if str(bill.get("authorization_uid") or "") != authorization_uid:
+            raise HTTPException(502, "UtilityAPI bill authorization is missing or does not match")
+        meter_uid = bill.get("meter_uid")
+        if not isinstance(meter_uid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", meter_uid):
+            raise HTTPException(502, "UtilityAPI bill meter reference is missing or invalid")
+        if meter_uid not in checked:
+            if len(checked) >= 50:
+                raise HTTPException(503, "UtilityAPI history exceeds safe meter verification limit")
+            meter = _utility("GET", f"/meters/{meter_uid}")
+            if meter.get("uid") != meter_uid or meter.get("authorization_uid") != authorization_uid:
+                raise HTTPException(502, "UtilityAPI bill belongs to another meter authorization")
+            checked.add(meter_uid)
+
+
+def _utility_validate_summaries(summaries, authorization_uid):
+    for entry in summaries:
+        if (not isinstance(entry, dict) or not entry.get("uid") or
+                str(entry.get("authorization_uid") or "") != authorization_uid):
+            raise HTTPException(502, "UtilityAPI billing summary ownership cannot be verified")
+
+
 @router.post("/utilityapi/sync")
 def sync_utility(body: SourceLink, who=Depends(require)):
     uid = who["id"]
     with appdb.connect() as c:
         link = _owned(c, uid, body.connection_id, "utilityapi")
-    auths = _utility("GET", "/authorizations", params={"forms": link["external_id"], "limit": 100})
-    approved = [r for r in (auths.get("authorizations") or [])
-                if r.get("form_uid") == link["external_id"] and
-                   not (r.get("is_revoked") or r.get("is_declined") or r.get("is_expired"))]
+    approved = _utility_authorizations(link)
     if not approved:
+        # Do not continue advertising obsolete payable obligations from an
+        # expired/revoked authorization. Historical bills remain observations.
+        with appdb.connect() as c:
+            appdb.execute(c, """UPDATE app_bill_source_records SET active=0
+                WHERE user_id=? AND source_link_id=? AND kind IN ('confirmed','incomplete')""",
+                (uid, link["id"]))
+            appdb.execute(c, """UPDATE app_bill_source_links
+                SET state='authorization_unavailable',last_error=? WHERE user_id=? AND id=?""",
+                ("Utility authorization expired or is unavailable", uid, link["id"]))
         raise HTTPException(409, "Utility authorization is still pending or unavailable")
     records = []
+    accounting_unavailable = False
     for a in approved:
-        uid_ref = str(a.get("uid") or "")
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", uid_ref):
-            continue
-        # Query only authorizations tied to this user's Ahead-created form.
-        # Both endpoints are read-only: do not activate meters or monitoring.
-        # DEMO is not in UtilityAPI's documented Accounting API rollout.
-        # Do not block bill-history imports by requesting unsupported summaries.
-        if a.get("utility") != "DEMO":
-            summaries = _utility("GET", "/accounting/billing-summaries",
-                                 params={"authorizations": uid_ref})
-            records.extend(normalize_utility(summaries, link["id"]))
-        bills = _utility("GET", "/bills", params={
+        uid_ref = a["uid"]
+        # Ordinary utility bills do not depend on optional Accounting support.
+        bills = _utility_pages("/bills", "bills", {
             "authorizations": uid_ref, "limit": 100, "order": "latest_first"})
-        records.extend(normalize_utility_history(bills, link["id"]))
+        _utility_validate_history(bills, uid_ref)
+        records.extend(normalize_utility_history({"bills": bills}, link["id"]))
+        if a.get("utility") != "DEMO":
+            try:
+                summaries = _utility_pages("/accounting/billing-summaries", "billing_summaries",
+                                          {"authorizations": uid_ref})
+            except HTTPException:
+                # Accounting is optional and not universally available. Keep
+                # last-good confirmed observations with original observed_at.
+                accounting_unavailable = True
+            else:
+                _utility_validate_summaries(summaries, uid_ref)
+                records.extend(normalize_utility({"billing_summaries": summaries}, link["id"]))
     sandbox = any(a.get("is_test") for a in approved)
     with appdb.connect() as c:
-        count = _save(c, uid, link["id"], "utilityapi", records)
-        appdb.execute(c, "UPDATE app_bill_source_links SET environment=? WHERE user_id=? AND id=?",
-                      ("sandbox" if sandbox else "production", uid, link["id"]))
+        count = _save(c, uid, link["id"], "utilityapi", records,
+                      retain_kinds=frozenset({"confirmed", "incomplete"}) if accounting_unavailable else frozenset())
+        appdb.execute(c, """UPDATE app_bill_source_links SET environment=?,last_error=?
+            WHERE user_id=? AND id=?""",
+            ("sandbox" if sandbox else "production",
+             "UtilityAPI accounting unavailable; payable records may be stale" if accounting_unavailable else None,
+             uid, link["id"]))
     return {"synced": count, "confirmed": sum(r["kind"] == "confirmed" for r in records),
             "incomplete": sum(r["kind"] == "incomplete" for r in records),
             "history": sum(r["kind"] == "history" for r in records),
+            "accounting_unavailable": accounting_unavailable,
             "sandbox": sandbox}
 
 
@@ -586,9 +882,19 @@ def spinwheel_profile(body: SourceLink, who=Depends(require)):
         _spinwheel_link_mode(link)
         if link["state"] != "connected" or not link["consent_at"]:
             raise HTTPException(409, "Explicit Spinwheel consent and verification are required")
-        if link["profile_requested_at"] and now - link["profile_requested_at"] < 86400:
-            raise HTTPException(429, "A Spinwheel credit profile can be requested only once per 24 hours")
-        # Reserve the slot before the upstream request to prevent repeat pulls.
+        # A durable per-USER quota survives new connections and disconnects.
+        # The conflict update has a database-level predicate, so simultaneous
+        # workers cannot both claim the credit-profile operation.
+        claimed = appdb.execute(c, """INSERT INTO app_spinwheel_profile_quota
+            (user_id,requested_at,consent_at,consent_version,connection_id)
+            VALUES (?,?,?,'v1.1',?) ON CONFLICT(user_id) DO UPDATE SET
+            requested_at=excluded.requested_at,consent_at=excluded.consent_at,
+            consent_version=excluded.consent_version,connection_id=excluded.connection_id
+            WHERE app_spinwheel_profile_quota.requested_at<=? RETURNING requested_at""",
+            (uid, now, link["consent_at"], body.connection_id, now - 86400)).fetchone()
+        if claimed is None:
+            raise HTTPException(429, "A Spinwheel credit profile can be requested only once per user every 24 hours")
+        # Keep per-link timestamp for existing diagnostics as well.
         appdb.execute(c, "UPDATE app_bill_source_links SET profile_requested_at=? WHERE id=? AND user_id=?",
                       (now, body.connection_id, uid))
     try:
@@ -653,12 +959,45 @@ def remove_source(connection_id: str, who=Depends(require)):
     if not link:
         raise HTTPException(404, "Connection not found")
     if link["provider"] == "utilityapi":
-        auths = _utility("GET", "/authorizations", params={"forms": link["external_id"], "limit": 100})
-        approved = [a for a in auths.get("authorizations") or [] if a.get("form_uid") == link["external_id"]]
-        for a in approved:
-            external_id = str(a.get("uid", ""))
-            if re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", external_id) and not a.get("is_revoked"):
-                _utility("POST", f"/authorizations/{external_id}/revoke")
+        # Fetch *every* authorization before any destructive remote call.
+        # Unknown/malformed ownership aborts the disconnect without touching
+        # local state or making partial revoke calls.
+        auths = _utility_pages("/authorizations", "authorizations",
+                               {"forms": link["external_id"], "limit": 100})
+        for a in auths:
+            if (not isinstance(a, dict) or a.get("form_uid") != link["external_id"] or
+                    not isinstance(a.get("uid"), str) or
+                    not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", a["uid"])):
+                raise HTTPException(502, "UtilityAPI returned an unverifiable authorization; disconnect was not completed")
+        # Include previously observed refs even if the provider later changed
+        # the form association. A moved *active* authorization needs operator
+        # review rather than guessing which Ahead user now owns it.
+        with appdb.connect() as c:
+            stored_refs = [r["authorization_uid"] for r in appdb.execute(c,
+                """SELECT authorization_uid FROM app_utility_authorization_refs
+                   WHERE user_id=? AND source_link_id=?""", (uid, connection_id)).fetchall()]
+        known = {a["uid"] for a in auths}
+        for ref in stored_refs:
+            if ref not in known:
+                latest = _utility("GET", f"/authorizations/{ref}")
+                if latest.get("uid") != ref:
+                    raise HTTPException(502, "Previously linked UtilityAPI authorization cannot be verified")
+                if not latest.get("is_revoked") and latest.get("form_uid") != link["external_id"]:
+                    raise HTTPException(409, "Previously linked utility authorization changed forms; operator review required")
+                auths.append(latest)
+                known.add(ref)
+        for a in auths:
+            ref = a["uid"]
+            if not a.get("is_revoked"):
+                confirmed = _utility("POST", f"/authorizations/{ref}/revoke")
+                if (confirmed.get("uid") != ref or
+                        not (confirmed.get("is_revoked") is True or confirmed.get("revoked"))):
+                    raise HTTPException(502, "UtilityAPI revocation not confirmed; connection retained")
+            # The provider's GET is the source of truth after a revoke.
+            latest = _utility("GET", f"/authorizations/{ref}")
+            if (latest.get("uid") != ref or latest.get("form_uid") != link["external_id"] or
+                    not (latest.get("is_revoked") is True or latest.get("revoked"))):
+                raise HTTPException(502, "UtilityAPI authorization still active or unverified; connection retained")
     elif link["provider"] == "spinwheel":
         _spinwheel_link_mode(link)
         _spinwheel("DELETE", f"/users/{link['external_id']}")

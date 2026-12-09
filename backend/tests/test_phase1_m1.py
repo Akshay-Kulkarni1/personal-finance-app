@@ -304,7 +304,7 @@ def test_additive_migration_preserves_old_transaction_and_is_repeatable(isolated
     with appdb.connect() as db:
         row = db.execute("SELECT amount_decimal,amount_x100,activity_type FROM app_bank_transactions WHERE id='t1'").fetchone()
         assert tuple(row) == ("-10.10",-1010,"spending")
-        assert [r["version"] for r in db.execute("SELECT version FROM app_schema_migrations")] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        assert [r["version"] for r in db.execute("SELECT version FROM app_schema_migrations")] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     appdb.initialize()
     with appdb.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM app_bank_transactions").fetchone()[0] == 1
@@ -369,7 +369,7 @@ def test_opening_balance_validation_isolation_and_legacy_default(isolated):
         # Both the new column and migration marker survive an idempotent reinitialize.
         with appdb.connect() as db:
             assert db.execute("SELECT opening_balance_x100 FROM app_manual_accounts WHERE id=?", (account,)).fetchone()[0] == -1
-            assert [r[0] for r in db.execute("SELECT version FROM app_schema_migrations ORDER BY version")] == list(range(1,10))
+            assert [r[0] for r in db.execute("SELECT version FROM app_schema_migrations ORDER BY version")] == list(range(1,12))
 
 
 def test_v7_migration_keeps_existing_manual_entries_and_assumes_zero_opening(isolated):
@@ -403,4 +403,4 @@ def test_v7_migration_keeps_existing_manual_entries_and_assumes_zero_opening(iso
         account = db.execute("SELECT opening_balance_x100 FROM app_manual_accounts WHERE id='wallet'").fetchone()
         assert account["opening_balance_x100"] == 0
         assert db.execute("SELECT amount_x100 FROM app_manual_transactions WHERE id='entry'").fetchone()[0] == -155
-        assert db.execute("SELECT COUNT(*) FROM app_schema_migrations").fetchone()[0] == 9
+        assert db.execute("SELECT COUNT(*) FROM app_schema_migrations").fetchone()[0] == 11

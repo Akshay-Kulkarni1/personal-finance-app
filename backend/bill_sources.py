@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 import appdb
 import bank
+import spinwheel_mock
 from auth import require
 from money_tracking import amount_x100, as_text
 
@@ -132,6 +133,28 @@ def normalize_utility(result, link_id):
             base.get("amount_due_date"), "amount_due", item.get("billing_account_uid"), "USD",
             base.get("statement_date")))
     return records
+
+
+def normalize_utility_history(result, link_id):
+    """Historical utility bills are charges for a period, NOT amounts due.
+
+    The ordinary UtilityAPI /bills endpoint is available in DEMO even when
+    Accounting Billing Summaries are unavailable. Never promote historical
+    bill totals to confirmed payment obligations.
+    """
+    rows = []
+    for item in result.get("bills") or []:
+        if not isinstance(item, dict) or not item.get("uid"):
+            continue
+        base = item.get("base") or {}
+        if not isinstance(base, dict):
+            base = {}
+        rows.append(_record(
+            "utilityapi", f"{link_id}:history:{item['uid']}", "history",
+            item.get("utility") or "Utility bill", base.get("bill_total_cost"),
+            None, "historical_bill_total", item.get("meter_uid"), "USD",
+            base.get("bill_end_date") or base.get("bill_start_date")))
+    return rows
 
 
 def normalize_spinwheel(result, link_id):
@@ -258,7 +281,30 @@ def _utility(method, path, json_body=None, params=None):
         raise HTTPException(502, "UtilityAPI request unavailable") from exc
 
 
+def _spinwheel_mock_requested():
+    return os.getenv("SPINWHEEL_MOCK_MODE", "false").lower() == "true"
+
+
+def _spinwheel_mock_enabled():
+    return (_spinwheel_mock_requested()
+            and os.getenv("AHEAD_ENV", "development").lower() in ("development", "test")
+            and os.getenv("SPINWHEEL_ENV", "sandbox").lower() == "sandbox")
+
+
+def _spinwheel_link_mode(link):
+    # A mode change must never route a real connection to the simulator or
+    # send a mock identifier to Spinwheel's actual API.
+    if (link["environment"] == "mock") != _spinwheel_mock_enabled():
+        raise HTTPException(409, "This Spinwheel connection belongs to a different mode. Switch modes to manage it")
+
+
 def _spinwheel(method, path, data=None, params=None):
+    if _spinwheel_mock_requested():
+        if not _spinwheel_mock_enabled():
+            raise HTTPException(503, "Spinwheel mock requires Ahead development mode and SPINWHEEL_ENV=sandbox")
+        return spinwheel_mock.respond(method, path, data, params)
+    if "/users/mock-" in path or str((params or {}).get("userId", "")).startswith("mock-"):
+        raise HTTPException(409, "Enable Spinwheel mock mode to manage this test connection")
     secret = os.getenv("SPINWHEEL_API_KEY")
     if not secret:
         raise HTTPException(503, "Spinwheel is not configured")
@@ -271,7 +317,15 @@ def _spinwheel(method, path, data=None, params=None):
             res = client.request(method, base + path,
                 headers={"Authorization": f"Bearer {secret}"}, json=data, params=params)
         if res.status_code == 429:
-            raise HTTPException(429, "Spinwheel rate limit reached; retry later")
+            raise HTTPException(429, "Spinwheel SMS request limit reached. Retry later; repeated attempts may lock verification temporarily.")
+        if res.status_code == 401:
+            raise HTTPException(502, "Spinwheel authentication failed. Check your sandbox API key and environment configuration.")
+        if res.status_code == 403:
+            raise HTTPException(502, "Spinwheel rejected access to this API. Confirm SMS Connect is enabled for your sandbox key.")
+        if res.status_code == 400:
+            # Provider errors sometimes contain identity information. Do not
+            # forward upstream payloads, phone numbers or birth dates to clients.
+            raise HTTPException(400, "Spinwheel rejected the SMS request. Check the US mobile number and sandbox test date of birth.")
         res.raise_for_status()
         return res.json() if res.content else {}
     except HTTPException:
@@ -295,7 +349,8 @@ def source_overview(who=Depends(require)):
     return {"connections": [dict(r) for r in links], "bank_connections": [dict(r) for r in bank_connections],
             "configured": {"plaid": bank.configured(),
                            "utilityapi": bool(os.getenv("UTILITYAPI_TOKEN")),
-                           "spinwheel": bool(os.getenv("SPINWHEEL_API_KEY"))},
+                           "spinwheel": bool(os.getenv("SPINWHEEL_API_KEY")) or _spinwheel_mock_enabled()},
+            "spinwheel_mock": _spinwheel_mock_enabled(),
             "payments_enabled": False}
 
 
@@ -306,23 +361,42 @@ def feed(who=Depends(require)):
     No cross-kind total or implicit reconciliation. Unknown values are null,
     and sandbox observations are clearly identified as non-live.
     """
+    # Never apply a shared LIMIT across different kinds of financial data:
+    # a lengthy utility history must not crowd actual obligations off the feed.
+    # Each category has its own bounded query and a visible truncation flag.
+    limit = 300
+    categories = ("confirmed", "predicted", "incomplete", "history")
+    rows = []
+    truncated = {}
     with appdb.connect() as c:
-        rows = appdb.execute(c, """SELECT r.id,r.provider,r.kind,r.payee,r.account_label,r.due_date,
-            r.amount_x100,r.currency,r.amount_role,r.statement_date,r.observed_at,r.active,
-            l.environment,l.last_success_at,l.last_error
-            FROM app_bill_source_records r JOIN app_bill_source_links l
-              ON l.id=r.source_link_id AND l.user_id=r.user_id
-            WHERE r.user_id=? AND r.active=1 AND r.user_hidden=0
-            ORDER BY CASE WHEN r.due_date IS NULL THEN 1 ELSE 0 END,r.due_date,r.payee LIMIT 300""",
-            (who["id"],)).fetchall()
+        for kind in categories:
+            order = ("r.statement_date DESC, r.id DESC" if kind == "history" else
+                     "CASE WHEN r.due_date IS NULL THEN 1 ELSE 0 END, "
+                     "r.due_date ASC, r.payee ASC, r.id ASC")
+            # `order` is chosen from fixed code literals, never a request value.
+            result = appdb.execute(c, f"""SELECT r.id,r.provider,r.kind,r.payee,r.account_label,r.due_date,
+                r.amount_x100,r.currency,r.amount_role,r.statement_date,r.observed_at,r.active,
+                l.environment,l.last_success_at,l.last_error
+                FROM app_bill_source_records r JOIN app_bill_source_links l
+                  ON l.id=r.source_link_id AND l.user_id=r.user_id
+                WHERE r.user_id=? AND r.kind=? AND r.active=1 AND r.user_hidden=0
+                ORDER BY {order} LIMIT ?""",
+                (who["id"], kind, limit + 1)).fetchall()
+            truncated[kind] = len(result) > limit
+            rows.extend(result[:limit])
         manual = appdb.execute(c, """SELECT id,payee,amount_x100,currency,first_due_date,frequency,status
-            FROM app_bills WHERE user_id=? AND status='active' ORDER BY first_due_date,id LIMIT 100""",
-            (who["id"],)).fetchall()
-    out = {"confirmed": [], "predicted": [], "incomplete": [], "manual": [], "payments_enabled": False}
+            FROM app_bills WHERE user_id=? AND status='active'
+            ORDER BY first_due_date,id LIMIT ?""", (who["id"], limit + 1)).fetchall()
+    truncated["manual"] = len(manual) > limit
+    manual = manual[:limit]
+    out = {"confirmed": [], "predicted": [], "incomplete": [], "history": [],
+           "manual": [], "truncated": truncated, "payments_enabled": False}
     for r in rows:
         item = dict(r)
         item["amount"] = as_text(item.pop("amount_x100")) if r["amount_x100"] is not None else None
-        item["sandbox"] = item.pop("environment") != "production"
+        environment = item.pop("environment")
+        item["sandbox"] = environment != "production"
+        item["mock"] = environment == "mock"
         item.pop("active")
         out[r["kind"]].append(item)
     out["manual"] = [{"id": r["id"], "payee": r["payee"], "amount": as_text(r["amount_x100"]),
@@ -424,15 +498,26 @@ def sync_utility(body: SourceLink, who=Depends(require)):
         uid_ref = str(a.get("uid") or "")
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", uid_ref):
             continue
-        # Single explicit UID per request, never an untrusted pagination URL.
-        data = _utility("GET", "/accounting/billing-summaries", params={"authorizations": uid_ref})
-        records.extend(normalize_utility(data, link["id"]))
+        # Query only authorizations tied to this user's Ahead-created form.
+        # Both endpoints are read-only: do not activate meters or monitoring.
+        # DEMO is not in UtilityAPI's documented Accounting API rollout.
+        # Do not block bill-history imports by requesting unsupported summaries.
+        if a.get("utility") != "DEMO":
+            summaries = _utility("GET", "/accounting/billing-summaries",
+                                 params={"authorizations": uid_ref})
+            records.extend(normalize_utility(summaries, link["id"]))
+        bills = _utility("GET", "/bills", params={
+            "authorizations": uid_ref, "limit": 100, "order": "latest_first"})
+        records.extend(normalize_utility_history(bills, link["id"]))
     sandbox = any(a.get("is_test") for a in approved)
     with appdb.connect() as c:
         count = _save(c, uid, link["id"], "utilityapi", records)
         appdb.execute(c, "UPDATE app_bill_source_links SET environment=? WHERE user_id=? AND id=?",
                       ("sandbox" if sandbox else "production", uid, link["id"]))
-    return {"synced": count, "kind": "confirmed", "sandbox": sandbox}
+    return {"synced": count, "confirmed": sum(r["kind"] == "confirmed" for r in records),
+            "incomplete": sum(r["kind"] == "incomplete" for r in records),
+            "history": sum(r["kind"] == "history" for r in records),
+            "sandbox": sandbox}
 
 
 class SpinwheelConnect(BaseModel):
@@ -448,7 +533,8 @@ def spinwheel_connect(body: SpinwheelConnect, who=Depends(require)):
     uid = who["id"]
     with appdb.connect() as c:
         existing = appdb.execute(c, """SELECT id,created_at,state FROM app_bill_source_links
-            WHERE user_id=? AND provider='spinwheel' ORDER BY created_at DESC LIMIT 1""", (uid,)).fetchone()
+            WHERE user_id=? AND provider='spinwheel' AND environment=? ORDER BY created_at DESC LIMIT 1""",
+            (uid, "mock" if _spinwheel_mock_enabled() else os.getenv("SPINWHEEL_ENV", "sandbox"))).fetchone()
     if existing and existing["state"] == "awaiting_verification" and time.time() - existing["created_at"] < 60:
         raise HTTPException(429, "Wait before requesting another verification code")
     ext = str(uuid.uuid4())
@@ -457,14 +543,17 @@ def spinwheel_connect(body: SpinwheelConnect, who=Depends(require)):
     result = _spinwheel("POST", "/users/connect/sms", {
         "phoneNumber": body.phone_number, "dateOfBirth": body.date_of_birth.isoformat(),
         "extUserId": ext,
-        "audit": {"consentTimestamp": datetime.fromtimestamp(now, timezone.utc).isoformat()},
+        # Spinwheel's Connect SMS contract includes the accepted agreement
+        # version/language and the form of user consent, not just its timestamp.
+        "audit": {"consentTimestamp": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                  "tosVersion": "v1.1", "tosLanguage": "en", "consentType": "WRITTEN"},
     })
     provider_id = result.get("userId") or (result.get("data") or {}).get("userId")
     if not isinstance(provider_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", provider_id):
         raise HTTPException(502, "Spinwheel returned an invalid connection identifier")
     with appdb.connect() as c:
         link = _upsert_link(c, uid, "spinwheel", provider_id, "awaiting_verification",
-                            os.getenv("SPINWHEEL_ENV", "sandbox"), now)
+                            "mock" if _spinwheel_mock_enabled() else os.getenv("SPINWHEEL_ENV", "sandbox"), now)
     return {"connection_id": link, "verification_required": True}
 
 
@@ -477,6 +566,7 @@ class SpinwheelCode(BaseModel):
 def spinwheel_verify(body: SpinwheelCode, who=Depends(require)):
     with appdb.connect() as c:
         link = _owned(c, who["id"], body.connection_id, "spinwheel")
+        _spinwheel_link_mode(link)
         if link["state"] != "awaiting_verification" or int(time.time()) - link["created_at"] > 300:
             raise HTTPException(409, "Verification expired or already completed")
     _spinwheel("POST", f"/users/{link['external_id']}/connect/sms/verify", {"code": body.code})
@@ -493,6 +583,7 @@ def spinwheel_profile(body: SourceLink, who=Depends(require)):
     now = int(time.time())
     with appdb.connect() as c:
         link = _owned(c, uid, body.connection_id, "spinwheel")
+        _spinwheel_link_mode(link)
         if link["state"] != "connected" or not link["consent_at"]:
             raise HTTPException(409, "Explicit Spinwheel consent and verification are required")
         if link["profile_requested_at"] and now - link["profile_requested_at"] < 86400:
@@ -521,6 +612,7 @@ def spinwheel_sync(body: SourceLink, who=Depends(require)):
     uid = who["id"]
     with appdb.connect() as c:
         link = _owned(c, uid, body.connection_id, "spinwheel")
+        _spinwheel_link_mode(link)
         if link["state"] != "connected":
             raise HTTPException(409, "Complete Spinwheel verification first")
     # Read cached profile; do not initiate an unbounded series of credit pulls.
@@ -568,10 +660,12 @@ def remove_source(connection_id: str, who=Depends(require)):
             if re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", external_id) and not a.get("is_revoked"):
                 _utility("POST", f"/authorizations/{external_id}/revoke")
     elif link["provider"] == "spinwheel":
+        _spinwheel_link_mode(link)
         _spinwheel("DELETE", f"/users/{link['external_id']}")
     with appdb.connect() as c:
         appdb.execute(c, "DELETE FROM app_bill_source_records WHERE user_id=? AND source_link_id=?",
                       (uid, connection_id))
         appdb.execute(c, "DELETE FROM app_bill_source_links WHERE user_id=? AND id=?",
                       (uid, connection_id))
-    return {"deleted": True, "provider_revoked": link["provider"] in ("utilityapi", "spinwheel")}
+    return {"deleted": True, "provider_revoked":
+            link["provider"] in ("utilityapi", "spinwheel") and link["environment"] != "mock"}

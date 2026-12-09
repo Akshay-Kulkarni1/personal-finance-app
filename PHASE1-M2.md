@@ -132,3 +132,55 @@ Run `git diff --check`, review the diff for secrets and destructive edits, then 
 - Upcoming dashboard preview covers the last 60 days and next 30 days, and first 100 active bill schedules. It discloses truncation rather than silently treating the subset as all bills. The full Bills page supports a bounded historical date window and pages through schedules.
 - This milestone does not perform external transfers or recurring automatic debit. Invoice reminders and payment initiation will require explicit user consent and separate approval.
 - Existing limitations (Phase 0 hosted Plaid webhooks, PostgreSQL backup/recovery, deployed TLS/email/monitoring, independent assessment, performance) remain listed in `PHASE0-PENDING.md`. Passing new local tests does not sign off production.
+
+
+## Spinwheel local end-to-end mock (optional)
+
+To test the whole Spinwheel flow **without a mobile phone, live SMS, provider charges,
+or contacting Spinwheel**, set the following in `backend/.env`:
+
+```dotenv
+AHEAD_ENV=development
+SPINWHEEL_ENV=sandbox
+SPINWHEEL_MOCK_MODE=true
+```
+
+`SPINWHEEL_API_KEY` can stay configured; while mock mode is active, **no Spinwheel
+HTTP requests are made**, and the key is never used by the mock. Restart the
+backend after editing `.env`. The mock is **disabled by default**, and it fails
+closed if `AHEAD_ENV=production` or `SPINWHEEL_ENV=production`.
+
+1. Sign in and open **Bills → Confirmed bills**.
+2. Under **Spinwheel**, accept the *local simulation* acknowledgement, then
+   select **Start mock verification**. No phone number or date of birth is needed.
+3. You can reload the page and select **Continue verification**. Enter mock OTP
+   **`000000`** and select **Verify code**. Any other code fails.
+4. Choose **Load mock debt profile** and accept the confirmation dialog.
+5. Observe **Ahead Mock Credit Card** ($45.67 minimum), **Ahead Mock Auto Loan**
+   ($210.25 minimum), and an incomplete mock loan separately under *Bills needing
+   more details*. The dates are synthetic and relative to the test day.
+6. Use **Refresh cached profile**; no duplicates should appear. Confirm the
+   **Predicted** tab does not include these records.
+7. Select **Disconnect & delete profile** to remove the local mock link and
+   all its stored observations. There is nothing to revoke at Spinwheel.
+
+This uses Ahead's ordinary authenticated, CSRF-protected billing endpoints and
+user-isolated store, not a fake frontend-only rendering. It never records bank
+transactions, marks bills paid, queries a credit bureau, or moves money.
+Mock records are labeled as synthetic; never treat them as actual amounts due.
+
+Verification commands:
+
+```bash
+cd backend && python -m pytest -q tests
+cd ../frontend && npm run test:routes && npm run test:money && npm run test:sources
+npm run lint && npm run build
+# With both services started and SPINWHEEL_MOCK_MODE=true:
+cd .. && python scripts/browser-smoke.py
+```
+
+The CI integration job enables `SPINWHEEL_MOCK_MODE=true` for its disposable
+browser-test account. The ordinary (non-mock) Spinwheel sandbox integration
+remains subject to separate live-provider acceptance testing. Revert the mock
+flag to `false` after testing and delete mock connections first; records from
+one mode cannot be operated on in the other mode.

@@ -34,7 +34,7 @@ function BillFields({ value, setValue }: { value: BillDraft; setValue: (v: BillD
   </div>;
 }
 
-type BillView = "confirmed" | "predicted" | "manual";
+type BillView = "confirmed" | "predicted" | "history" | "manual";
 
 export default function BillsPage() {
   const [view, setView] = useState<BillView>("confirmed");
@@ -94,7 +94,7 @@ export default function BillsPage() {
     {error && <p role="alert" className="rounded-xl bg-act-soft p-3 text-sm text-act">{error}</p>}
     {success && <p role="status" className="rounded-xl bg-good-soft p-3 text-sm text-good">{success}</p>}
     <nav aria-label="Bill view" className="flex flex-wrap gap-2" role="tablist">
-      {([ ["confirmed", "Confirmed bills"], ["predicted", "Predicted charges"], ["manual", "Manual bills"] ] as const).map(([id,title]) =>
+      {([ ["confirmed", "Confirmed bills"], ["predicted", "Predicted charges"], ["history", "Utility history"], ["manual", "Manual bills"] ] as const).map(([id,title]) =>
         <button key={id} type="button" role="tab" aria-selected={view===id}
           className={view===id ? action : secondary} onClick={()=>setView(id)}>{title}</button>)}
     </nav>

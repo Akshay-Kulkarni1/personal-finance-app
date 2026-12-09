@@ -79,7 +79,7 @@ def run(base):
             expect(tracking.locator("input[aria-label='Amount (no sign)']").locator("xpath=preceding-sibling::span")).to_have_text("−")
             tracking.get_by_label("Amount (no sign)").fill("34.25")
             tracking.get_by_label("Description").fill("Browser test purchase")
-            tracking.get_by_label("Category", exact=True).select_option(label="Browser groceries")
+            tracking.get_by_role("combobox", name="Transaction category", exact=True).select_option(label="Browser groceries")
             tracking.get_by_role("button", name="Record transaction").click()
             expect(page.get_by_text("Transaction recorded.", exact=True)).to_be_visible()
             summary = page.get_by_role("region", name="Financial summaries")
@@ -113,6 +113,8 @@ def run(base):
             print("PASS: manual account balance on Home and editable opening balance")
             nav.get_by_role("link", name="Activity").click()
             tracking = page.get_by_role("region", name="Manual financial tracking")
+            # The entry form remounts on navigation, so its account selection resets.
+            tracking.get_by_role("combobox", name="Manual account", exact=True).select_option(label="Browser test wallet (USD)")
             tracking.get_by_label("Activity").last.select_option("income")
             prefix = tracking.locator("input[aria-label='Amount (no sign)']").locator("xpath=preceding-sibling::span")
             expect(prefix).to_have_text("+")
@@ -151,6 +153,10 @@ def run(base):
             expect(page.get_by_role("heading", name="Bills coming due")).to_be_visible()
             expect(page.locator('[aria-label="Upcoming bills"]').get_by_text("Browser test internet")).to_be_visible()
             nav.get_by_role("link", name="Bills").click()
+            # Wait for Next.js client navigation before reloading. Without this,
+            # a fast reload can refresh Home instead of the destination page.
+            expect(page).to_have_url(re.compile(r"/bills/?$"))
+            expect(page.get_by_role("heading", name="Bills & due dates")).to_be_visible()
             page.reload(wait_until="domcontentloaded")
             expect(page.get_by_role("heading", name="Bills & due dates")).to_be_visible()
             page.get_by_role("tab", name="Manual bills").click()
@@ -164,6 +170,51 @@ def run(base):
             # Marking a bill paid must not create a second spending entry.
             expect(page.get_by_role("region", name="Unified transaction feed").get_by_text("Browser test internet")).to_have_count(0)
             print("PASS: bills navigation, recurring UI, Home preview, paid status, no duplicate spending")
+
+            # Spinwheel-only mock E2E runs in CI with SPINWHEEL_MOCK_MODE=true.
+            # No SMS, external provider requests or real credit profile is used.
+            nav.get_by_role("link", name="Bills").click()
+            page.get_by_role("tab", name="Confirmed bills").click()
+            provider = page.get_by_role("region", name="Spinwheel connection")
+            mock_mode = context.request.get(base + "/api/ahead/bills/sources").json().get("spinwheel_mock", False)
+            if mock_mode:
+                expect(provider.get_by_text("Spinwheel local mock enabled", exact=False)).to_be_visible()
+                expect(provider.get_by_label("Mobile number (E.164)")).to_have_count(0)
+                provider.get_by_role("checkbox").check()
+                provider.get_by_role("button", name="Start mock verification").click()
+                expect(provider.get_by_text("Mock verification ready", exact=False)).to_be_visible()
+                page.reload(wait_until="domcontentloaded")
+                provider = page.get_by_role("region", name="Spinwheel connection")
+                provider.get_by_role("button", name="Continue verification").click()
+                provider.get_by_label("6-digit verification code").fill("123456")
+                provider.get_by_role("button", name="Verify code").click()
+                expect(page.get_by_text("Incorrect mock code", exact=False)).to_be_visible()
+                provider.get_by_label("6-digit verification code").fill("000000")
+                provider.get_by_role("button", name="Verify code").click()
+                expect(page.get_by_text("Spinwheel verified.", exact=False)).to_be_visible()
+                page.once("dialog", lambda dialog: dialog.accept())
+                provider.get_by_role("button", name="Load mock debt profile").click()
+                expect(page.get_by_text("Synthetic debt profile loaded.", exact=True)).to_be_visible()
+                confirmed = page.get_by_role("region", name="Confirmed bills")
+                expect(confirmed.get_by_text("Ahead Mock Credit Card", exact=True)).to_be_visible()
+                expect(confirmed.get_by_text("Ahead Mock Auto Loan", exact=True)).to_be_visible()
+                expect(confirmed.get_by_text("−USD 45.67", exact=True)).to_be_visible()
+                expect(confirmed.get_by_text("−USD 210.25", exact=True)).to_be_visible()
+                assert confirmed.get_by_text("Ahead Mock Credit Card", exact=True).count() == 1
+                provider.get_by_role("button", name="Refresh cached profile").click()
+                expect(page.get_by_text("Spinwheel cached debt details refreshed.", exact=True)).to_be_visible()
+                assert confirmed.get_by_text("Ahead Mock Credit Card", exact=True).count() == 1
+                page.get_by_role("tab", name="Predicted charges").click()
+                expect(page.get_by_role("region", name="Confirmed bills")).to_have_count(0)
+                expect(page.get_by_role("region", name="Predicted bills").get_by_text("Ahead Mock Credit Card")).to_have_count(0)
+                page.get_by_role("tab", name="Confirmed bills").click()
+                page.once("dialog", lambda dialog: dialog.accept())
+                provider.get_by_role("button", name="Disconnect & delete profile").click()
+                expect(page.get_by_text("Spinwheel connection deleted.", exact=True)).to_be_visible()
+                expect(page.get_by_role("region", name="Confirmed bills").get_by_text("Ahead Mock Credit Card")).to_have_count(0)
+                print("PASS: Spinwheel local mock consent, wrong/correct OTP, synthetic debts, caching and deletion")
+            else:
+                print("NOTE: Spinwheel mock browser journey skipped (SPINWHEEL_MOCK_MODE is off)")
 
             page.goto("/accounts", wait_until="domcontentloaded")
             expect(page.get_by_role("heading", name="Connected banks")).to_be_visible()

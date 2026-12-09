@@ -132,20 +132,21 @@ export type BillSettlement = { status: "paid" | "unpaid" | "skipped"; transactio
 
 export type SourceBill = {
   id: string; provider: "plaid_recurring" | "plaid_liabilities" | "utilityapi" | "spinwheel";
-  kind: "confirmed" | "predicted" | "incomplete"; payee: string; account_label: string | null;
+  kind: "confirmed" | "predicted" | "incomplete" | "history"; payee: string; account_label: string | null;
   due_date: string | null; amount: string | null; currency: string | null;
   amount_role: string; statement_date: string | null; observed_at: number;
-  sandbox: boolean; last_success_at: number | null; last_error: string | null;
+  sandbox: boolean; mock: boolean; last_success_at: number | null; last_error: string | null;
 };
 export type BillsSourceFeed = {
-  confirmed: SourceBill[]; predicted: SourceBill[]; incomplete: SourceBill[];
+  confirmed: SourceBill[]; predicted: SourceBill[]; incomplete: SourceBill[]; history: SourceBill[];
   manual: {id: string;payee: string;amount: string;currency: string;due_date: string;frequency: string;source: string}[];
+  truncated: Record<"confirmed" | "predicted" | "history" | "incomplete" | "manual", boolean>;
   payments_enabled: false;
 };
 export type BillSourceConnection = {id: string; provider: string; state: string; environment: string; consent_at: number|null; created_at: number; last_success_at: number|null; last_error: string|null};
 export type BillsSourceOverview = {
   connections: BillSourceConnection[]; bank_connections: {id: string;institution_name: string|null}[];
-  configured: {plaid: boolean;utilityapi: boolean;spinwheel: boolean}; payments_enabled: false;
+  configured: {plaid: boolean;utilityapi: boolean;spinwheel: boolean}; spinwheel_mock: boolean; payments_enabled: false;
 };
 
 export type BankTransaction = { id: string; account_id: string; date: string; amount: number; amount_decimal: string | null; currency: string | null; pending_transaction_id: string | null; name: string; merchant: string | null; category: string | null; pending: number };
@@ -196,7 +197,7 @@ export const api = {
   plaidLiabilitiesSync: (connection_id: string) => call<{synced:number}>("/bills/sources/plaid/liabilities/sync", {method:"POST",body:JSON.stringify({connection_id})}),
   plaidLiabilitiesConsent: (connection_id: string) => call<{link_token:string}>("/bills/sources/plaid/consent-link-token", {method:"POST",body:JSON.stringify({connection_id})}),
   utilityAuthorizationForm: () => call<{connection_id:string;authorization_url:string}>("/bills/sources/utilityapi/authorization-form", {method:"POST"}),
-  utilitySync: (connection_id: string) => call<{synced:number}>("/bills/sources/utilityapi/sync", {method:"POST",body:JSON.stringify({connection_id})}),
+  utilitySync: (connection_id: string) => call<{synced:number;confirmed:number;incomplete:number;history:number;sandbox:boolean}>("/bills/sources/utilityapi/sync", {method:"POST",body:JSON.stringify({connection_id})}),
   spinwheelConnect: (phone_number:string,date_of_birth:string,consent:boolean) => call<{connection_id:string;verification_required:boolean}>("/bills/sources/spinwheel/connect",{method:"POST",body:JSON.stringify({phone_number,date_of_birth,consent})}),
   spinwheelVerify: (connection_id:string,code:string) => call<{connected:boolean}>("/bills/sources/spinwheel/verify",{method:"POST",body:JSON.stringify({connection_id,code})}),
   spinwheelProfile: (connection_id:string) => call<{synced:number}>("/bills/sources/spinwheel/profile",{method:"POST",body:JSON.stringify({connection_id})}),

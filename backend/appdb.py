@@ -182,6 +182,78 @@ P1_BILL_SOURCE_DDL = [
 ]
 
 
+# Milestone 2 hardening: at-most-once historical collection per user-owned meter.
+# An in-flight/ambiguous provider request is NOT retried automatically: the
+# upstream may have accepted a billable operation before the connection failed.
+P1_UTILITY_COLLECTION_DDL = [
+    """CREATE TABLE IF NOT EXISTS app_utility_meter_collections (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+        source_link_id TEXT NOT NULL,
+        authorization_uid TEXT NOT NULL,
+        meter_uid TEXT NOT NULL,
+        state TEXT NOT NULL,
+        duration_months INTEGER NOT NULL,
+        consent_at BIGINT NOT NULL,
+        requested_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        UNIQUE(source_link_id,meter_uid),
+        FOREIGN KEY(user_id,source_link_id)
+            REFERENCES app_bill_source_links(user_id,id) ON DELETE CASCADE)""",
+    "CREATE INDEX IF NOT EXISTS app_utility_meter_collections_user ON app_utility_meter_collections(user_id,source_link_id)",
+]
+
+
+# Phase 1 / Milestone 2 release hardening: historical snapshots and durable
+# per-user provider-request quotas survive disconnect/reconnection.
+P1_M2_RELEASE_COLUMNS = {"app_bill_occurrences": {
+    "expected_amount_x100": "BIGINT", "payee_at_settlement": "TEXT",
+}}
+P1_M2_RELEASE_DDL = [
+    """CREATE TABLE IF NOT EXISTS app_utility_real_service_claims (
+        user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+        service_hash TEXT NOT NULL, requested_at BIGINT NOT NULL,
+        consent_version TEXT NOT NULL, PRIMARY KEY(user_id,service_hash))""",
+    """CREATE TABLE IF NOT EXISTS app_utility_authorization_refs (
+        authorization_uid TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+        source_link_id TEXT NOT NULL,
+        discovered_at BIGINT NOT NULL,
+        FOREIGN KEY(user_id,source_link_id)
+            REFERENCES app_bill_source_links(user_id,id) ON DELETE CASCADE)""",
+    "CREATE INDEX IF NOT EXISTS app_utility_authorization_refs_link ON app_utility_authorization_refs(user_id,source_link_id)",
+    """CREATE TABLE IF NOT EXISTS app_utility_form_quota (
+        user_id TEXT PRIMARY KEY REFERENCES app_users(id) ON DELETE CASCADE,
+        requested_at BIGINT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS app_spinwheel_profile_quota (
+        user_id TEXT PRIMARY KEY REFERENCES app_users(id) ON DELETE CASCADE,
+        requested_at BIGINT NOT NULL, consent_at BIGINT NOT NULL,
+        consent_version TEXT NOT NULL, connection_id TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS app_utility_real_collection_quota (
+        user_id TEXT PRIMARY KEY REFERENCES app_users(id) ON DELETE CASCADE,
+        requested_at BIGINT NOT NULL, consent_at BIGINT NOT NULL,
+        consent_version TEXT NOT NULL)""",
+]
+
+
+def _backfill_bill_snapshots(c):
+    """Legacy rows have no prior plan versions; best available backfill only.
+
+    Previously edited bills cannot be reconstructed; after this migration a
+    settlement always retains the amount/payee seen when it was recorded.
+    """
+    execute(c, """UPDATE app_bill_occurrences
+        SET expected_amount_x100=(SELECT b.amount_x100 FROM app_bills b
+                                    WHERE b.user_id=app_bill_occurrences.user_id
+                                      AND b.id=app_bill_occurrences.bill_id)
+        WHERE expected_amount_x100 IS NULL""")
+    execute(c, """UPDATE app_bill_occurrences
+        SET payee_at_settlement=(SELECT b.payee FROM app_bills b
+                                  WHERE b.user_id=app_bill_occurrences.user_id
+                                    AND b.id=app_bill_occurrences.bill_id)
+        WHERE payee_at_settlement IS NULL""")
+
+
 def _backfill_phase1(c):
     """Reconcile existing Plaid rows from canonical decimal text, not SQL floats."""
     from money_tracking import amount_x100, as_text, classify
@@ -267,6 +339,16 @@ def _migrate(c, pg):
         for statement in P1_BILL_SOURCE_DDL:
             c.execute(statement)
         execute(c, "INSERT INTO app_schema_migrations(version,applied_at) VALUES (?,?)", (9, int(time.time())))
+    if 10 not in applied:
+        for statement in P1_UTILITY_COLLECTION_DDL:
+            c.execute(statement)
+        execute(c, "INSERT INTO app_schema_migrations(version,applied_at) VALUES (?,?)", (10, int(time.time())))
+    if 11 not in applied:
+        _add_columns(c, pg, P1_M2_RELEASE_COLUMNS)
+        for statement in P1_M2_RELEASE_DDL:
+            c.execute(statement)
+        _backfill_bill_snapshots(c)
+        execute(c, "INSERT INTO app_schema_migrations(version,applied_at) VALUES (?,?)", (11, int(time.time())))
 
 
 def _settings():

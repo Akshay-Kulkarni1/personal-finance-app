@@ -1,3 +1,4 @@
+import type { UtilityMeterState } from "./bill-source-state";
 // Same-origin API gateway; works with either localhost or 127.0.0.1 and
 // avoids cross-origin cookies, CORS and mixed-network-family issues.
 // The server-side Next.js rewrite is configured in next.config.ts.
@@ -135,7 +136,7 @@ export type SourceBill = {
   kind: "confirmed" | "predicted" | "incomplete" | "history"; payee: string; account_label: string | null;
   due_date: string | null; amount: string | null; currency: string | null;
   amount_role: string; statement_date: string | null; observed_at: number;
-  sandbox: boolean; mock: boolean; last_success_at: number | null; last_error: string | null;
+  sandbox: boolean; mock: boolean; source_state: string; last_success_at: number | null; last_error: string | null;
 };
 export type BillsSourceFeed = {
   confirmed: SourceBill[]; predicted: SourceBill[]; incomplete: SourceBill[]; history: SourceBill[];
@@ -144,6 +145,10 @@ export type BillsSourceFeed = {
   payments_enabled: false;
 };
 export type BillSourceConnection = {id: string; provider: string; state: string; environment: string; consent_at: number|null; created_at: number; last_success_at: number|null; last_error: string|null};
+export type UtilityStatus = {
+  authorized: boolean; real_collection_enabled: boolean; duration_months: number;
+  meters: {meter_id: string; utility: string; demo: boolean; state: UtilityMeterState; bill_count: number; can_collect: boolean}[];
+};
 export type BillsSourceOverview = {
   connections: BillSourceConnection[]; bank_connections: {id: string;institution_name: string|null}[];
   configured: {plaid: boolean;utilityapi: boolean;spinwheel: boolean}; spinwheel_mock: boolean; payments_enabled: false;
@@ -197,6 +202,8 @@ export const api = {
   plaidLiabilitiesSync: (connection_id: string) => call<{synced:number}>("/bills/sources/plaid/liabilities/sync", {method:"POST",body:JSON.stringify({connection_id})}),
   plaidLiabilitiesConsent: (connection_id: string) => call<{link_token:string}>("/bills/sources/plaid/consent-link-token", {method:"POST",body:JSON.stringify({connection_id})}),
   utilityAuthorizationForm: () => call<{connection_id:string;authorization_url:string}>("/bills/sources/utilityapi/authorization-form", {method:"POST"}),
+  utilityStatus: (connection_id: string) => call<UtilityStatus>("/bills/sources/utilityapi/status?connection_id="+encodeURIComponent(connection_id)),
+  utilityCollectHistory: (connection_id: string,meter_id: string,consent: boolean) => call<{accepted:boolean;demo:boolean;duration_months:number}>("/bills/sources/utilityapi/collect-history", {method:"POST",body:JSON.stringify({connection_id,meter_id,consent})}),
   utilitySync: (connection_id: string) => call<{synced:number;confirmed:number;incomplete:number;history:number;sandbox:boolean}>("/bills/sources/utilityapi/sync", {method:"POST",body:JSON.stringify({connection_id})}),
   spinwheelConnect: (phone_number:string,date_of_birth:string,consent:boolean) => call<{connection_id:string;verification_required:boolean}>("/bills/sources/spinwheel/connect",{method:"POST",body:JSON.stringify({phone_number,date_of_birth,consent})}),
   spinwheelVerify: (connection_id:string,code:string) => call<{connected:boolean}>("/bills/sources/spinwheel/verify",{method:"POST",body:JSON.stringify({connection_id,code})}),

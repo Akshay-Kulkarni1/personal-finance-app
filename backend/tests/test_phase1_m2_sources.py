@@ -18,8 +18,7 @@ def client(monkeypatch,tmp_path):
     monkeypatch.delenv("APP_DATABASE_URL",raising=False)
     monkeypatch.setenv("AHEAD_ENV","development")
     monkeypatch.setenv("AHEAD_DEMO_MODE","false")
-    # Local .env may enable Spinwheel mock mode. Provider-contract tests
-    # exercise the real adapter unless they explicitly opt into the mock.
+    # Do not inherit SPINWHEEL_MOCK_MODE=true from local backend/.env in provider-contract tests.
     monkeypatch.setenv("SPINWHEEL_MOCK_MODE", "false")
     monkeypatch.setenv("AHEAD_ENCRYPTION_KEY",Fernet.generate_key().decode())
     monkeypatch.setenv("DEV_MAIL_OUTBOX",str(tmp_path/"mail"))
@@ -165,15 +164,16 @@ def test_utility_owned_authorization_not_cross_user(client,monkeypatch):
     def fake(method,path,json_body=None,params=None):
         requested.append((path,params))
         if path=="/authorizations":
-            return {"authorizations":[{"uid":"someone_else","form_uid":"formB"},
-                {"uid":"mine","form_uid":"formA","is_test":True,"is_revoked":False}]}
-        return {"billing_summaries":[{"uid":"bill","base":{"amount_due":40.01,"amount_due_date":"2026-12-20"}}]}
+            return {"authorizations":[{"uid":"mine","form_uid":"formA","is_test":True,"is_revoked":False}]}
+        if path=="/bills":
+            return {"bills": []}
+        return {"billing_summaries":[{"uid":"bill","authorization_uid":"mine","base":{"amount_due":40.01,"amount_due_date":"2026-12-20"}}]}
     monkeypatch.setattr(sources,"_utility",fake)
     res=client.post("/bills/sources/utilityapi/sync",json={"connection_id":link})
     assert res.status_code==200,res.text
     assert requested==[("/authorizations",{"forms":"formA","limit":100}),
-                       ("/accounting/billing-summaries",{"authorizations":"mine"}),
-                       ("/bills",{"authorizations":"mine","limit":100,"order":"latest_first"})]
+                       ("/bills",{"authorizations":"mine","limit":100,"order":"latest_first"}),
+                       ("/accounting/billing-summaries",{"authorizations":"mine"})]
     assert client.get("/bills/sources/feed").json()["confirmed"][0]["sandbox"] is True
 
 
@@ -187,11 +187,12 @@ def test_utility_revoke_before_delete(client,monkeypatch):
         operations.append((method,path))
         if path=="/authorizations":
             return {"authorizations":[{"uid":"au1","form_uid":"formB"}]}
-        return {"uid":"au1","is_revoked":True}
+        return {"uid":"au1","form_uid":"formB","is_revoked":True}
     monkeypatch.setattr(sources,"_utility",fake)
     response=client.delete("/bills/sources/"+link)
     assert response.status_code==200,response.text
-    assert operations==[("GET","/authorizations"),("POST","/authorizations/au1/revoke")]
+    assert operations==[("GET","/authorizations"),("POST","/authorizations/au1/revoke"),
+                       ("GET","/authorizations/au1")]
     assert client.get("/bills/sources/feed").json()["confirmed"]==[]
 
 
@@ -265,12 +266,13 @@ def test_demo_utility_history_visible_after_sync_not_confirmed(client, monkeypat
         calls.append((method,path,params))
         if path == "/authorizations":
             return {"authorizations": [
-                {"uid": "other", "form_uid": "foreignForm", "is_test": True},
                 {"uid": "ours", "form_uid": "ourForm", "is_test": True, "utility": "DEMO"}]}
         if path == "/accounting/billing-summaries":
             return {"billing_summaries": []}
+        if path == "/meters/test_meter":
+            return {"uid":"test_meter", "authorization_uid":"ours"}
         if path == "/bills":
-            return {"bills": [{"uid": "h1", "utility": "DEMO", "base": {
+            return {"bills": [{"uid": "h1", "authorization_uid": "ours", "meter_uid": "test_meter", "utility": "DEMO", "base": {
                 "bill_total_cost": 108.12, "bill_end_date": "2025-12-31"}}]}
         raise AssertionError(path)
     monkeypatch.setattr(sources, "_utility", fake)
@@ -493,3 +495,573 @@ def test_hidden_observation_stays_hidden_after_sync(client):
         assert other.patch(f"/bills/sources/records/{item_id}", json={"hidden": False}).status_code == 404
     assert client.patch(f"/bills/sources/records/{item_id}", json={"hidden": False}).status_code == 200
     assert client.get("/bills/sources/feed").json()["predicted"][0]["amount"] == "99.00"
+
+
+# Historical collection is a *separate*, potentially billable provider action.
+# These tests reproduce the original failure: two DEMO authorizations on one
+# token, only one of which belongs to the Ahead-created form.
+def utility_fake(form="our_form", activated=False, count=0, meter_ids=("ours_meter",)):
+    calls = []
+
+    def api(method, path, json_body=None, params=None):
+        calls.append((method, path, json_body, params))
+        if path == "/authorizations":
+            all_auths = [
+                {"uid": "other_auth", "form_uid": "other_form", "utility": "DEMO", "is_test": True},
+                {"uid": "our_auth", "form_uid": form, "utility": "DEMO", "is_test": True},
+            ]
+            return {"authorizations": [a for a in all_auths if not params or a["form_uid"] == params.get("forms")]}
+        if path == "/authorizations/our_auth/revoke" or path == "/authorizations/our_auth":
+            return {"uid":"our_auth", "form_uid":form, "is_revoked":True}
+        if path == "/meters":
+            assert params["authorizations"] == "our_auth"
+            return {"meters": [{"uid": mid} for mid in meter_ids]}
+        if path == "/meters/historical-collection":
+            return {"success": True, "meters": json_body["meters"],
+                    "collection_duration": json_body["collection_duration"]}
+        if path.startswith("/meters/"):
+            mid = path.split("/")[-1]
+            return {"uid": mid, "authorization_uid": "our_auth", "utility": "DEMO",
+                    "is_activated": activated, "bill_count": count, "status": "updated"}
+        if path == "/bills":
+            return {"bills": [{"uid": f"bill-{i}", "authorization_uid":"our_auth",
+                "meter_uid": meter_ids[0], "utility": "DEMO", "base": {
+                "bill_total_cost": 100 + i, "bill_end_date": "2026-12-01"}} for i in range(count)]}
+        raise AssertionError(path)
+
+    return api, calls
+
+
+def test_utility_status_only_looks_up_our_form_and_actual_meter(client, monkeypatch):
+    owner = user(client, "utility-status@example.test")
+    with appdb.connect() as db:
+        link = sources._upsert_link(db, owner, "utilityapi", "our_form", "awaiting_authorization", "sandbox")
+    fake, calls = utility_fake()
+    monkeypatch.setattr(sources, "_utility", fake)
+    response = client.get("/bills/sources/utilityapi/status", params={"connection_id": link})
+    assert response.status_code == 200, response.text
+    status = response.json()
+    assert status["authorized"] is True
+    assert status["meters"] == [{"meter_id": "ours_meter", "utility": "DEMO", "demo": True,
+                                 "state": "needs_collection", "bill_count": 0, "can_collect": True}]
+    assert ("GET", "/meters", None, {"authorizations": "our_auth"}) in calls
+    assert not any(call[1] == "/meters" and call[3] == {"authorizations": "other_auth"} for call in calls)
+    assert not any(call[0] == "POST" for call in calls)
+
+
+def test_utility_collection_rejects_foreign_meter_and_requires_consent(client, monkeypatch):
+    owner = user(client, "utility-foreign-meter@example.test")
+    with appdb.connect() as db:
+        link = sources._upsert_link(db, owner, "utilityapi", "our_form", "connected", "sandbox")
+    fake, calls = utility_fake()
+    monkeypatch.setattr(sources, "_utility", fake)
+    endpoint = "/bills/sources/utilityapi/collect-history"
+    assert client.post(endpoint, json={"connection_id": link, "meter_id": "ours_meter", "consent": False}).status_code == 422
+    assert client.post(endpoint, json={"connection_id": link, "meter_id": "other_meter", "consent": True}).status_code == 404
+    assert not any(c[1] == "/meters/historical-collection" for c in calls)
+
+
+def test_utility_demo_collection_at_most_once_and_history_import(client, monkeypatch):
+    owner = user(client, "utility-collect@example.test")
+    with appdb.connect() as db:
+        link = sources._upsert_link(db, owner, "utilityapi", "our_form", "awaiting_authorization", "sandbox")
+        assert appdb.execute(db, "SELECT COUNT(*) n FROM app_schema_migrations WHERE version=10").fetchone()["n"] == 1
+    fake, calls = utility_fake()
+    monkeypatch.setattr(sources, "_utility", fake)
+    endpoint = "/bills/sources/utilityapi/collect-history"
+    payload = {"connection_id": link, "meter_id": "ours_meter", "consent": True}
+    first = client.post(endpoint, json=payload)
+    assert first.status_code == 200, first.text
+    assert first.json() == {"accepted": True, "demo": True, "duration_months": 12}
+    assert client.post(endpoint, json=payload).status_code == 409
+    posts = [c for c in calls if c[1] == "/meters/historical-collection"]
+    assert len(posts) == 1 and posts[0][2] == {"meters": ["ours_meter"], "collection_duration": 12}
+    assert client.get("/bills/sources/utilityapi/status", params={"connection_id": link}).json()["meters"][0]["state"] == "collecting"
+    with appdb.connect() as db:
+        attempt = appdb.execute(db, "SELECT * FROM app_utility_meter_collections WHERE user_id=?", (owner,)).fetchone()
+        assert attempt["authorization_uid"] == "our_auth" and attempt["meter_uid"] == "ours_meter"
+        assert attempt["consent_at"] and attempt["state"] == "accepted"
+    loaded, _ = utility_fake(activated=True, count=12)
+    monkeypatch.setattr(sources, "_utility", loaded)
+    meter = client.get("/bills/sources/utilityapi/status", params={"connection_id": link}).json()["meters"][0]
+    assert meter["state"] == "ready" and meter["bill_count"] == 12
+    assert meter["can_collect"] is False
+    synced = client.post("/bills/sources/utilityapi/sync", json={"connection_id": link})
+    assert synced.status_code == 200, synced.text
+    assert synced.json()["history"] == 12 and synced.json()["confirmed"] == 0
+    feed = client.get("/bills/sources/feed").json()
+    assert len(feed["history"]) == 12 and feed["confirmed"] == []
+    assert client.post("/bills/sources/utilityapi/sync", json={"connection_id": link}).status_code == 200
+    assert len(client.get("/bills/sources/feed").json()["history"]) == 12
+
+
+def test_utility_collection_uncertain_response_is_never_retried(client, monkeypatch):
+    from fastapi import HTTPException
+    owner = user(client, "utility-uncertain@example.test")
+    with appdb.connect() as db:
+        link = sources._upsert_link(db, owner, "utilityapi", "our_form", "connected", "sandbox")
+    fake, calls = utility_fake()
+    def fails(method, path, json_body=None, params=None):
+        if path == "/meters/historical-collection":
+            calls.append((method, path, json_body, params))
+            raise HTTPException(502, "Simulated lost provider response")
+        return fake(method, path, json_body, params)
+    monkeypatch.setattr(sources, "_utility", fails)
+    payload = {"connection_id": link, "meter_id": "ours_meter", "consent": True}
+    endpoint = "/bills/sources/utilityapi/collect-history"
+    assert client.post(endpoint, json=payload).status_code == 502
+    assert client.post(endpoint, json=payload).status_code == 409
+    assert len([c for c in calls if c[1] == "/meters/historical-collection"]) == 1
+    meter = client.get("/bills/sources/utilityapi/status", params={"connection_id": link}).json()["meters"][0]
+    assert meter["state"] == "needs_review" and meter["can_collect"] is False
+    with appdb.connect() as db:
+        assert appdb.execute(db, "SELECT state FROM app_utility_meter_collections WHERE user_id=?",(owner,)).fetchone()["state"] == "uncertain"
+
+
+def test_utility_real_collection_requires_operator_flag(client, monkeypatch):
+    owner = user(client, "utility-real@example.test")
+    with appdb.connect() as db:
+        link = sources._upsert_link(db, owner, "utilityapi", "live_form", "awaiting_authorization", "provider")
+    fake, calls = utility_fake(form="live_form")
+    def live(method,path,json_body=None,params=None):
+        result = fake(method,path,json_body,params)
+        if path == "/authorizations":
+            result["authorizations"][-1].update({"utility":"PG&E","is_test":False})
+        elif path.startswith("/meters/"):
+            result["utility"]="PG&E"
+            result["base"] = {"service_identifier": "TEST-SERVICE-A"}
+        return result
+    monkeypatch.setattr(sources, "_utility", live)
+    monkeypatch.delenv("UTILITYAPI_ENABLE_REAL_COLLECTION", raising=False)
+    endpoint = "/bills/sources/utilityapi/collect-history"
+    payload={"connection_id":link,"meter_id":"ours_meter","consent":True}
+    assert client.post(endpoint,json=payload).status_code == 403
+    assert not any(c[1] == "/meters/historical-collection" for c in calls)
+    status=client.get("/bills/sources/utilityapi/status",params={"connection_id":link}).json()
+    assert status["meters"][0]["can_collect"] is False
+    monkeypatch.setenv("UTILITYAPI_ENABLE_REAL_COLLECTION", "true")
+    assert client.post(endpoint,json=payload).status_code == 403
+    monkeypatch.setenv("UTILITYAPI_REAL_COLLECTION_OPERATOR_APPROVED", "true")
+    monkeypatch.setenv("UTILITYAPI_REAL_METER_HMAC_KEY", "test-only-stable-utility-identity-key-1234")
+    assert client.post(endpoint,json=payload).status_code == 200
+    assert len([c for c in calls if c[1]=="/meters/historical-collection"])==1
+
+
+def test_utility_multiple_meters_collection_only_selected(client,monkeypatch):
+    owner=user(client,"utility-multimeter@example.test")
+    with appdb.connect() as db:
+        link=sources._upsert_link(db,owner,"utilityapi","our_form","connected","sandbox")
+    fake,calls=utility_fake(meter_ids=("meter_one","meter_two"))
+    monkeypatch.setattr(sources,"_utility",fake)
+    result=client.post("/bills/sources/utilityapi/collect-history",json={"connection_id":link,"meter_id":"meter_two","consent":True})
+    assert result.status_code==200,result.text
+    assert [c[2]["meters"] for c in calls if c[1]=="/meters/historical-collection"]==[["meter_two"]]
+    status=client.get("/bills/sources/utilityapi/status",params={"connection_id":link}).json()
+    assert [m["state"] for m in status["meters"]]==["needs_collection","collecting"]
+
+
+def test_utility_pagination_rejects_foreign_next_and_preserves_snapshot(client,monkeypatch):
+    owner=user(client,"utility-pagination@example.test")
+    with appdb.connect() as db:
+        link=sources._upsert_link(db,owner,"utilityapi","our_form","connected","sandbox")
+        sources._save(db,owner,link,"utilityapi",[record("utilityapi","prior")])
+    fake,_=utility_fake()
+    def malicious(method,path,json_body=None,params=None):
+        if path=="/bills":
+            return {"bills":[],"next":"https://evil.example/api/v2/bills?after=anything"}
+        return fake(method,path,json_body,params)
+    monkeypatch.setattr(sources,"_utility",malicious)
+    result=client.post("/bills/sources/utilityapi/sync",json={"connection_id":link})
+    assert result.status_code==502
+    assert len(client.get("/bills/sources/feed").json()["confirmed"])==1
+
+
+def test_utility_full_pagination_imports_all_bills(client,monkeypatch):
+    owner=user(client,"utility-full-pagination@example.test")
+    with appdb.connect() as db:
+        link=sources._upsert_link(db,owner,"utilityapi","our_form","connected","sandbox")
+    fake,_=utility_fake()
+    def paginated(method,path,json_body=None,params=None):
+        if path=="/bills":
+            after=params.get("after")
+            n=2 if after else 1
+            return {"bills":[{"uid":f"bill{n}","authorization_uid":"our_auth", "meter_uid":"ours_meter",
+                                 "utility":"DEMO","base":{"bill_total_cost":n}}],
+                    "next":None if after else "https://utilityapi.com/api/v2/bills?authorizations=our_auth&after=page2"}
+        return fake(method,path,json_body,params)
+    monkeypatch.setattr(sources,"_utility",paginated)
+    result=client.post("/bills/sources/utilityapi/sync",json={"connection_id":link})
+    assert result.status_code==200,result.text
+    assert result.json()["history"]==2
+
+
+def test_utility_collection_cascades_and_privacy_export(client,monkeypatch):
+    owner=user(client,"utility-privacy@example.test")
+    with appdb.connect() as db:
+        link=sources._upsert_link(db,owner,"utilityapi","our_form","connected","sandbox")
+    fake,_=utility_fake()
+    monkeypatch.setattr(sources,"_utility",fake)
+    assert client.post("/bills/sources/utilityapi/collect-history",json={"connection_id":link,"meter_id":"ours_meter","consent":True}).status_code==200
+    export=client.post("/auth/privacy/export",json={"password":"ValidPassw0rd-Its-A-Test!"})
+    assert export.status_code==200
+    entries=export.json()["utility_meter_collections"]
+    assert len(entries)==1 and entries[0]["duration_months"]==12
+    assert "ours_meter" not in str(entries) and "our_auth" not in str(entries)
+    assert client.delete("/bills/sources/"+link).status_code==200
+    with appdb.connect() as db:
+        assert appdb.execute(db,"SELECT COUNT(*) n FROM app_utility_meter_collections WHERE user_id=?",(owner,)).fetchone()["n"]==0
+
+
+def test_utility_cross_authorization_bill_rejected(client,monkeypatch):
+    owner=user(client,"utility-cross-bill@example.test")
+    with appdb.connect() as db:
+        link=sources._upsert_link(db,owner,"utilityapi","our_form","connected","sandbox")
+        sources._save(db,owner,link,"utilityapi",[record("utilityapi","old_safe")])
+    fake,_=utility_fake()
+    def malicious(method,path,json_body=None,params=None):
+        if path=="/bills":
+            return {"bills":[{"uid":"foreign_bill","authorization_uid":"other_auth","utility":"DEMO",
+                              "base":{"bill_total_cost":123}}]}
+        return fake(method,path,json_body,params)
+    monkeypatch.setattr(sources,"_utility",malicious)
+    result=client.post("/bills/sources/utilityapi/sync",json={"connection_id":link})
+    assert result.status_code==502,result.text
+    feed=client.get("/bills/sources/feed").json()
+    assert len(feed["confirmed"])==1 and not feed["history"]
+
+
+def test_utility_status_and_collection_reject_other_user_link(client,monkeypatch):
+    owner=user(client,"utility-link-owner@example.test")
+    with appdb.connect() as db:
+        link=sources._upsert_link(db,owner,"utilityapi","our_form","connected","sandbox")
+    fake,calls=utility_fake()
+    monkeypatch.setattr(sources,"_utility",fake)
+    other=TestClient(main.app)
+    try:
+        user(other,"utility-link-other@example.test")
+        assert other.get("/bills/sources/utilityapi/status",params={"connection_id":link}).status_code==404
+        assert other.post("/bills/sources/utilityapi/collect-history",json={"connection_id":link,
+                            "meter_id":"ours_meter","consent":True}).status_code==404
+        assert not calls
+    finally:
+        other.close()
+
+# Release-hardening adversarial cases. No vendor requests, credit pulls, or
+# meter activations occur in these tests; _utility and _spinwheel are mocked.
+
+def test_release_utility_bills_missing_or_foreign_ownership_never_replace_last_good(client, monkeypatch):
+    uid = user(client, "release-bill-owner@example.test")
+    with appdb.connect() as db:
+        link = sources._upsert_link(db, uid, "utilityapi", "owner_form", "connected", "sandbox")
+        sources._save(db, uid, link, "utilityapi", [record("utilityapi", "good-old")])
+    original = {"uid": "bill-1", "authorization_uid": "owner_auth", "meter_uid": "owner_meter",
+                "base": {"bill_total_cost": 19.24, "bill_end_date": "2026-10-01"}}
+    for change in (
+        {"authorization_uid": None}, {"authorization_uid": "stranger_auth"},
+        {"meter_uid": None}, {"meter_uid": "stranger_meter"},
+    ):
+        item = {**original, **change}
+        calls = []
+        def provider(method, path, json_body=None, params=None):
+            calls.append(path)
+            if path == "/authorizations":
+                return {"authorizations": [{"uid": "owner_auth", "form_uid": "owner_form", "utility": "DEMO", "is_test": True}]}
+            if path == "/bills":
+                return {"bills": [item]}
+            if path.startswith("/meters/"):
+                meter_id = path.rsplit("/", 1)[1]
+                return {"uid": meter_id, "authorization_uid": "owner_auth" if meter_id == "owner_meter" else "stranger_auth"}
+            raise AssertionError(path)
+        monkeypatch.setattr(sources, "_utility", provider)
+        response = client.post("/bills/sources/utilityapi/sync", json={"connection_id": link})
+        assert response.status_code == 502, (change, response.text)
+        feed = client.get("/bills/sources/feed").json()
+        assert len(feed["confirmed"]) == 1 and feed["confirmed"][0]["amount"] == "44.12"
+        assert feed["history"] == []
+    # Even when the bill's claimed owner is right, the meter GET must agree.
+    def foreign_meter(method, path, json_body=None, params=None):
+        if path == "/authorizations":
+            return {"authorizations": [{"uid": "owner_auth", "form_uid": "owner_form", "utility": "DEMO", "is_test": True}]}
+        if path == "/bills":
+            return {"bills": [original]}
+        if path == "/meters/owner_meter":
+            return {"uid": "owner_meter", "authorization_uid": "stranger_auth"}
+        raise AssertionError(path)
+    monkeypatch.setattr(sources, "_utility", foreign_meter)
+    assert client.post("/bills/sources/utilityapi/sync", json={"connection_id": link}).status_code == 502
+
+
+def test_release_revoke_paginates_confirms_every_auth_and_preserves_link_on_failure(client, monkeypatch):
+    uid = user(client, "release-revocation@example.test")
+    with appdb.connect() as db:
+        link = sources._upsert_link(db, uid, "utilityapi", "owned_form", "connected", "sandbox")
+    revoked = set()
+    calls = []
+    def provider(method, path, json_body=None, params=None):
+        calls.append((method, path))
+        if path == "/authorizations":
+            if params.get("after"):
+                return {"authorizations": [{"uid": "auth2", "form_uid": "owned_form"}], "next": None}
+            return {"authorizations": [{"uid": "auth1", "form_uid": "owned_form"}],
+                    "next": "https://utilityapi.com/api/v2/authorizations?forms=owned_form&after=page2"}
+        if path.endswith("/revoke"):
+            auth = path.split("/")[2]
+            revoked.add(auth)
+            return {"uid": auth, "is_revoked": True}
+        if path.startswith("/authorizations/"):
+            auth = path.split("/")[-1]
+            return {"uid": auth, "form_uid": "owned_form", "is_revoked": auth in revoked}
+        raise AssertionError(path)
+    monkeypatch.setattr(sources, "_utility", provider)
+    response = client.delete("/bills/sources/" + link)
+    assert response.status_code == 200, response.text
+    assert revoked == {"auth1", "auth2"}
+    assert ("GET", "/authorizations/auth2") in calls
+    with appdb.connect() as db:
+        assert appdb.execute(db, "SELECT 1 FROM app_bill_source_links WHERE id=?", (link,)).fetchone() is None
+
+
+def test_release_revoke_rejects_foreign_page_without_revoking_anything(client, monkeypatch):
+    uid = user(client, "release-revocation-foreign@example.test")
+    with appdb.connect() as db:
+        link = sources._upsert_link(db, uid, "utilityapi", "owned_form", "connected", "sandbox")
+    calls = []
+    def provider(method, path, json_body=None, params=None):
+        calls.append((method, path))
+        if path == "/authorizations":
+            if params.get("after"):
+                return {"authorizations": [{"uid": "foreign", "form_uid": "different_form"}]}
+            return {"authorizations": [{"uid": "our_auth", "form_uid": "owned_form"}],
+                    "next": "https://utilityapi.com/api/v2/authorizations?after=page2"}
+        raise AssertionError(path)
+    monkeypatch.setattr(sources, "_utility", provider)
+    assert client.delete("/bills/sources/" + link).status_code == 502
+    assert not any(path.endswith("/revoke") for _, path in calls)
+    with appdb.connect() as db:
+        assert appdb.execute(db, "SELECT 1 FROM app_bill_source_links WHERE id=?", (link,)).fetchone()
+
+
+def test_release_revoke_partial_vendor_failure_retains_local_link(client, monkeypatch):
+    from fastapi import HTTPException
+    uid = user(client, "release-revoke-partial@example.test")
+    with appdb.connect() as db:
+        link = sources._upsert_link(db, uid, "utilityapi", "owned_form", "connected", "sandbox")
+    revoked = set()
+    def provider(method, path, json_body=None, params=None):
+        if path == "/authorizations":
+            return {"authorizations": [{"uid": "auth1", "form_uid": "owned_form"},
+                                       {"uid": "auth2", "form_uid": "owned_form"}]}
+        if path.endswith("/revoke"):
+            auth = path.split("/")[2]
+            if auth == "auth2":
+                raise HTTPException(503, "temporary outage")
+            revoked.add(auth)
+            return {"uid": auth, "is_revoked": True}
+        if path.startswith("/authorizations/"):
+            auth = path.split("/")[-1]
+            return {"uid": auth, "form_uid": "owned_form", "is_revoked": auth in revoked}
+        raise AssertionError(path)
+    monkeypatch.setattr(sources, "_utility", provider)
+    assert client.delete("/bills/sources/" + link).status_code == 503
+    assert revoked == {"auth1"}
+    with appdb.connect() as db:
+        assert appdb.execute(db, "SELECT 1 FROM app_bill_source_links WHERE id=?", (link,)).fetchone()
+
+
+def test_release_revocation_ack_without_verified_get_is_not_disconnect(client, monkeypatch):
+    uid = user(client, "release-revoke-not-verified@example.test")
+    with appdb.connect() as db:
+        link = sources._upsert_link(db, uid, "utilityapi", "owned_form", "connected", "sandbox")
+    def provider(method, path, json_body=None, params=None):
+        if path == "/authorizations":
+            return {"authorizations": [{"uid": "auth1", "form_uid": "owned_form"}]}
+        if path.endswith("/revoke"):
+            return {"uid": "auth1", "is_revoked": True}
+        if path == "/authorizations/auth1":
+            return {"uid": "auth1", "form_uid": "owned_form", "is_revoked": False}
+        raise AssertionError(path)
+    monkeypatch.setattr(sources, "_utility", provider)
+    assert client.delete("/bills/sources/" + link).status_code == 502
+    with appdb.connect() as db:
+        assert appdb.execute(db, "SELECT 1 FROM app_bill_source_links WHERE id=?", (link,)).fetchone()
+
+
+def test_release_accounting_unsupported_does_not_block_histories_or_refresh_payable(client, monkeypatch):
+    from fastapi import HTTPException
+    uid = user(client, "release-accounting-unsupported@example.test")
+    with appdb.connect() as db:
+        link = sources._upsert_link(db, uid, "utilityapi", "owned_form", "connected", "production")
+        sources._save(db, uid, link, "utilityapi", [record("utilityapi", "prior_confirmed")])
+    with appdb.connect() as db:
+        before = appdb.execute(db, "SELECT observed_at FROM app_bill_source_records WHERE user_id=?", (uid,)).fetchone()["observed_at"]
+    calls = []
+    def provider(method, path, json_body=None, params=None):
+        calls.append(path)
+        if path == "/authorizations":
+            return {"authorizations": [{"uid": "owned_auth", "form_uid": "owned_form", "utility": "SOMEUTILITY", "is_test": False}]}
+        if path == "/bills":
+            return {"bills": [{"uid": "history1", "authorization_uid": "owned_auth", "meter_uid": "owned_meter",
+                              "utility": "SOMEUTILITY", "base": {"bill_total_cost": 80, "bill_end_date": "2026-11-10"}}]}
+        if path == "/meters/owned_meter":
+            return {"uid": "owned_meter", "authorization_uid": "owned_auth"}
+        if path == "/accounting/billing-summaries":
+            raise HTTPException(404, "Accounting unsupported")
+        raise AssertionError(path)
+    monkeypatch.setattr(sources, "_utility", provider)
+    response = client.post("/bills/sources/utilityapi/sync", json={"connection_id": link})
+    assert response.status_code == 200, response.text
+    assert response.json()["history"] == 1 and response.json()["accounting_unavailable"] is True
+    feed = client.get("/bills/sources/feed").json()
+    assert len(feed["history"]) == 1
+    assert len(feed["confirmed"]) == 1 and feed["confirmed"][0]["observed_at"] == before
+    assert feed["confirmed"][0]["last_error"] is not None
+    assert calls.index("/bills") < calls.index("/accounting/billing-summaries")
+
+
+def test_release_spinwheel_user_quota_survives_new_connection_and_disconnection(client, monkeypatch):
+    uid = user(client, "release-spinwheel-quota@example.test")
+    with appdb.connect() as db:
+        links = [sources._upsert_link(db, uid, "spinwheel", "sw_" + str(i), "connected", "sandbox", 123456)
+                 for i in range(3)]
+    calls = []
+    monkeypatch.setattr(sources, "_spinwheel", lambda *args, **kwargs: (calls.append(args), {"data": {"creditCards": []}})[1])
+    endpoint = "/bills/sources/spinwheel/profile"
+    assert client.post(endpoint, json={"connection_id": links[0]}).status_code == 200
+    assert client.post(endpoint, json={"connection_id": links[1]}).status_code == 429
+    assert client.delete("/bills/sources/" + links[0]).status_code == 200
+    assert client.post(endpoint, json={"connection_id": links[2]}).status_code == 429
+    assert sum(args[1].endswith("/debtProfile") for args in calls) == 1
+    with appdb.connect() as db:
+        assert appdb.execute(db, "SELECT requested_at FROM app_spinwheel_profile_quota WHERE user_id=?", (uid,)).fetchone()
+
+
+def test_release_zero_bill_terminal_status_and_ambiguous_state():
+    assert sources._utility_collection_state({"is_activated": True, "status": "updated", "bill_count": 0},
+                                             {"state": "accepted"})[0] == "empty"
+    assert sources._utility_collection_state({"is_activated": True, "status": "errored", "bill_count": 0},
+                                             {"state": "accepted"})[0] == "needs_review"
+    assert sources._utility_collection_state({"is_activated": True, "status": "updated", "bill_count": 0},
+                                             {"state": "uncertain"})[0] == "needs_review"
+
+
+def test_release_form_generation_is_user_rate_limited(client, monkeypatch):
+    user(client, "release-utility-forms@example.test")
+    calls = []
+    def provider(method, path, json_body=None, params=None):
+        calls.append(path)
+        return {"uid": "safe_form", "url": "https://utilityapi.com/authorize/safe_form"}
+    monkeypatch.setattr(sources, "_utility", provider)
+    path = "/bills/sources/utilityapi/authorization-form"
+    first = client.post(path)
+    assert first.status_code == 201, first.text
+    assert client.post(path).status_code == 429
+    assert calls == ["/forms"]
+
+
+def test_release_real_collection_requires_two_flags_and_user_level_budget(client, monkeypatch):
+    user_id = user(client, "release-real-collection-budget@example.test")
+    with appdb.connect() as db:
+        link1 = sources._upsert_link(db, user_id, "utilityapi", "form1", "connected", "production")
+        link2 = sources._upsert_link(db, user_id, "utilityapi", "form2", "connected", "production")
+    posts = []
+    def provider(method, path, json_body=None, params=None):
+        form = (params or {}).get("forms", "form1")
+        auth = "auth1" if form == "form1" else "auth2"
+        meter_id = "meter1" if form == "form1" else "meter2"
+        if path == "/authorizations":
+            return {"authorizations": [{"uid": auth, "form_uid": form, "utility": "REAL", "is_test": False}]}
+        if path == "/meters":
+            selected = "meter1" if params["authorizations"] == "auth1" else "meter2"
+            return {"meters": [{"uid": selected}]}
+        if path == "/meters/historical-collection":
+            posts.append(json_body)
+            return {"success": True, "meters": json_body["meters"]}
+        if path.startswith("/meters/"):
+            selected = path.rsplit("/", 1)[1]
+            selected_auth = "auth1" if selected == "meter1" else "auth2"
+            return {"uid": selected, "authorization_uid": selected_auth, "utility": "REAL", "is_activated": False,
+                    "status": "updated", "bill_count": 0, "base": {"service_identifier": selected}}
+        raise AssertionError(path)
+    monkeypatch.setattr(sources, "_utility", provider)
+    endpoint = "/bills/sources/utilityapi/collect-history"
+    data = {"connection_id": link1, "meter_id": "meter1", "consent": True}
+    monkeypatch.setenv("UTILITYAPI_ENABLE_REAL_COLLECTION", "true")
+    monkeypatch.delenv("UTILITYAPI_REAL_COLLECTION_OPERATOR_APPROVED", raising=False)
+    assert client.post(endpoint, json=data).status_code == 403
+    assert posts == []
+    monkeypatch.setenv("UTILITYAPI_REAL_COLLECTION_OPERATOR_APPROVED", "true")
+    monkeypatch.setenv("UTILITYAPI_REAL_METER_HMAC_KEY", "test-only-stable-utility-identity-key-1234")
+    assert client.post(endpoint, json=data).status_code == 200
+    denied = client.post(endpoint, json={"connection_id": link2, "meter_id": "meter2", "consent": True})
+    assert denied.status_code == 429, denied.text
+    assert posts == [{"meters": ["meter1"], "collection_duration": 12}]
+
+
+def test_release_bound_authorization_change_of_form_fails_closed(client, monkeypatch):
+    uid = user(client, "release-auth-moved@example.test")
+    with appdb.connect() as db:
+        old = sources._upsert_link(db, uid, "utilityapi", "first_form", "connected", "sandbox")
+        newer = sources._upsert_link(db, uid, "utilityapi", "second_form", "connected", "sandbox")
+    def provider(method, path, json_body=None, params=None):
+        if path == "/authorizations":
+            return {"authorizations": [{"uid": "same_auth", "form_uid": params["forms"],
+                                        "utility": "DEMO", "is_test": True}]}
+        if path == "/bills":
+            return {"bills": []}
+        if path == "/authorizations/same_auth":
+            return {"uid": "same_auth", "form_uid": "second_form", "is_revoked": False}
+        raise AssertionError(path)
+    monkeypatch.setattr(sources, "_utility", provider)
+    assert client.post("/bills/sources/utilityapi/sync", json={"connection_id": old}).status_code == 200
+    # Provider says the same authorization is now on a different form.
+    assert client.post("/bills/sources/utilityapi/sync", json={"connection_id": newer}).status_code == 409
+    # Disconnect cannot guess whether to revoke the moved live authorization.
+    # It retains both local links for operator reconciliation.
+    def moved(method, path, json_body=None, params=None):
+        if path == "/authorizations":
+            return {"authorizations": []}
+        if path == "/authorizations/same_auth":
+            return {"uid": "same_auth", "form_uid": "second_form", "is_revoked": False}
+        raise AssertionError(path)
+    monkeypatch.setattr(sources, "_utility", moved)
+    assert client.delete("/bills/sources/" + old).status_code == 409
+    with appdb.connect() as db:
+        assert appdb.execute(db, "SELECT COUNT(*) AS n FROM app_bill_source_links WHERE user_id=?", (uid,)).fetchone()["n"] == 2
+
+
+def test_release_real_collection_same_service_reconnection_is_blocked(client, monkeypatch):
+    uid = user(client, "release-real-same-service@example.test")
+    with appdb.connect() as db:
+        old = sources._upsert_link(db, uid, "utilityapi", "form1", "connected", "production")
+        newer = sources._upsert_link(db, uid, "utilityapi", "form2", "connected", "production")
+    posts = []
+    def provider(method, path, json_body=None, params=None):
+        if path == "/authorizations":
+            form = params["forms"]
+            return {"authorizations": [{"uid": "a"+form, "form_uid": form, "utility": "REAL", "is_test": False}]}
+        if path == "/meters":
+            return {"meters": [{"uid": "m"+params["authorizations"]}]}
+        if path == "/meters/historical-collection":
+            posts.append(json_body)
+            return {"success": True, "meters": json_body["meters"]}
+        if path.startswith("/meters/"):
+            meter = path.rsplit("/", 1)[1]
+            return {"uid": meter, "authorization_uid": meter[1:], "utility": "REAL", "is_activated": False,
+                    "status": "updated", "bill_count": 0,
+                    "base": {"service_identifier": "THE-SAME-SERVICE"}}
+        raise AssertionError(path)
+    monkeypatch.setattr(sources, "_utility", provider)
+    monkeypatch.setenv("UTILITYAPI_ENABLE_REAL_COLLECTION", "true")
+    monkeypatch.setenv("UTILITYAPI_REAL_COLLECTION_OPERATOR_APPROVED", "true")
+    monkeypatch.setenv("UTILITYAPI_REAL_METER_HMAC_KEY", "test-only-stable-utility-identity-key-1234")
+    endpoint = "/bills/sources/utilityapi/collect-history"
+    assert client.post(endpoint, json={"connection_id": old, "meter_id": "maform1", "consent": True}).status_code == 200
+    # Simulate 25 hours passing for the *per-user* rate budget. Persistent
+    # service fingerprint must still deny a repeat collection on a new meter UID.
+    with appdb.connect() as db:
+        appdb.execute(db, "UPDATE app_utility_real_collection_quota SET requested_at=0 WHERE user_id=?", (uid,))
+    response = client.post(endpoint, json={"connection_id": newer, "meter_id": "maform2", "consent": True})
+    assert response.status_code == 409, response.text
+    assert len(posts) == 1
+    with appdb.connect() as db:
+        assert appdb.execute(db, "SELECT COUNT(*) AS n FROM app_utility_real_service_claims WHERE user_id=?", (uid,)).fetchone()["n"] == 1

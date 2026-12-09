@@ -82,7 +82,7 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements.txt
       - run: python -m pip install -r backend/requirements.txt
-      - name: PostgreSQL M2 to v5 migration and multi-user isolation smoke
+      - name: PostgreSQL migrations 1-11 and multi-user isolation smoke
         run: python scripts/smoke-postgres.py
         env:
           AHEAD_TEST_PG_URL: postgresql://ahead_test:ci-disposable-only@127.0.0.1:5432/ahead_ci

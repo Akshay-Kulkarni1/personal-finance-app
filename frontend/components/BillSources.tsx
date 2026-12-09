@@ -1,9 +1,10 @@
 "use client";
 import Script from "next/script";
 import { useCallback, useEffect, useState } from "react";
-import { api, type BillsSourceFeed, type BillsSourceOverview, type SourceBill } from "@/lib/api";
+import { api, type BillsSourceFeed, type BillsSourceOverview, type SourceBill, type UtilityStatus } from "@/lib/api";
 import { formatMoney } from "@/lib/money-presentation";
 import { E164_PHONE_PATTERN } from "@/lib/spinwheel-phone";
+import { utilityMeterMessage, providerObservationWarning } from "@/lib/bill-source-state";
 
 const secondary = "rounded-full border border-line px-3 py-2 text-xs font-semibold disabled:opacity-50";
 const primary = "rounded-full bg-dark px-4 py-2 text-xs font-semibold text-white disabled:opacity-50";
@@ -24,11 +25,12 @@ function RecordList({items,kind,checkedAt}: {items:SourceBill[];kind:SourceBill[
         <p className="text-xs text-muted">{item.mock ? "Spinwheel local mock" : sourceName[item.provider]} · {item.mock ? "Synthetic test data" : item.sandbox ? "Sandbox / test data" : "Provider-reported data"}</p>
         <p className="mt-1 text-xs text-muted">{kind === "history" ? `Billing period ended: ${item.statement_date ?? "Unavailable"}` : `${kind === "predicted" ? "Predicted next charge" : "Provider due date"}: ${item.due_date ?? "Not supplied"}`} · {item.amount_role.replaceAll("_"," ")}</p>
         {item.statement_date && kind !== "history" && <p className="text-xs text-muted">Statement {item.statement_date}</p>}
-        <p className="text-xs text-muted">Last retrieved {sourceDate(item.last_success_at)}</p>
-        {item.last_success_at !== null && checkedAt !== null && checkedAt - item.last_success_at > 48*3600 && <p className="text-xs text-act">Data may be stale; refresh the connection before relying on it.</p>}
+        <p className="text-xs text-muted">Observation retrieved {sourceDate(item.observed_at)}</p>
+        {providerObservationWarning(kind, item.observed_at, checkedAt, item.source_state, item.last_error) &&
+          <p className="text-xs text-act">{providerObservationWarning(kind, item.observed_at, checkedAt, item.source_state, item.last_error)}</p>}
       </div>
       <div className="text-right">
-        <p className={`font-bold tabular-nums ${kind === "history" ? "text-ink" : "text-act"}`}>{item.amount === null ? "Amount unavailable" : kind === "history" ? formatMoney(item.amount,item.currency || "USD",true) : `${kind === "predicted" ? "~" : ""}${formatMoney("-"+item.amount,item.currency || "USD",true)}`}</p>
+        <p className={`font-bold tabular-nums ${kind === "history" ? "text-ink" : "text-act"}`}>{item.amount === null ? "Amount unavailable" : kind === "history" ? formatMoney(item.amount,item.currency || "USD",false) : `${kind === "predicted" ? "~" : ""}${formatMoney("-"+item.amount,item.currency || "USD",true)}`}</p>
         <p className="text-xs text-muted">{item.mock ? "Simulated amount, not a real bill" : kind === "predicted" ? "Estimate, not an actual bill" : kind === "confirmed" ? "Reported obligation" : kind === "history" ? "Historical charge; not a current amount due" : "Missing provider data"}</p>
       </div>
     </article>)}
@@ -51,16 +53,31 @@ export function BillSources({view}: {view:"confirmed"|"predicted"|"history"}) {
   const [error,setError] = useState("");
   const [notice,setNotice] = useState("");
   const [formUrl,setFormUrl] = useState("");
+  const [utilityStatuses,setUtilityStatuses] = useState<Record<string,UtilityStatus>>({});
+  const [utilityStatusErrors,setUtilityStatusErrors] = useState<Record<string,string>>({});
+  const [utilityConsent,setUtilityConsent] = useState<Record<string,boolean>>({});
+  const loadUtilityStatuses = useCallback(async (o: BillsSourceOverview) => {
+    const links = o.connections.filter(c=>c.provider==="utilityapi");
+    const results = await Promise.all(links.map(async c => {
+      try {return {id:c.id,status:await api.utilityStatus(c.id),error:""};}
+      catch(e) {return {id:c.id,status:null,error:e instanceof Error?e.message:"Unable to read meter status"};}
+    }));
+    const statuses:Record<string,UtilityStatus>={};
+    const errors:Record<string,string>={};
+    for(const r of results){if(r.status)statuses[r.id]=r.status;if(r.error)errors[r.id]=r.error;}
+    setUtilityStatuses(statuses);setUtilityStatusErrors(errors);
+  },[]);
   const refresh = useCallback(async () => {
     const [o, f] = await Promise.all([api.billSources(),api.billSourcesFeed()]);
     setOverview(o);setFeed(f);setCheckedAt(Math.floor(Date.now()/1000));setBankId(old=>old || o.bank_connections[0]?.id || "");
-  },[]);
+    await loadUtilityStatuses(o);
+  },[loadUtilityStatuses]);
   useEffect(()=>{ let alive=true;
     Promise.all([api.billSources(),api.billSourcesFeed()]).then(([o,f])=>{
-      if(alive){setOverview(o);setFeed(f);setCheckedAt(Math.floor(Date.now()/1000));setBankId(o.bank_connections[0]?.id||"");}
+      if(alive){setOverview(o);setFeed(f);setCheckedAt(Math.floor(Date.now()/1000));setBankId(o.bank_connections[0]?.id||"");void loadUtilityStatuses(o);}
     }).catch(()=>{if(alive)setError("Unable to load provider billing data.");});
     return ()=>{alive=false;};
-  },[]);
+  },[loadUtilityStatuses]);
   // Clock access belongs in effects/callbacks, never in React render.
   // Refresh once a minute so an open tab can recognize a newly stale provider feed.
   useEffect(() => {
@@ -86,6 +103,12 @@ export function BillSources({view}: {view:"confirmed"|"predicted"|"history"}) {
   }
   async function createUtilityForm(){
     await run(async()=>{const r=await api.utilityAuthorizationForm();setFormUrl(r.authorization_url);},"Open the UtilityAPI authorization form and finish authorization with your utility provider.");
+  }
+  async function collectUtilityHistory(connection_id:string,meter_id:string,demo:boolean){
+    if(!utilityConsent[connection_id+":"+meter_id]) {setError("Consent is required to collect utility history.");return;}
+    if(!demo&&!window.confirm("Real utility historical collection may incur provider charges for 12 months of data. Ahead cannot quote the exact price. Confirm that you authorize this one-time collection?"))return;
+    await run(()=>api.utilityCollectHistory(connection_id,meter_id,true),"Historical collection accepted. Use Refresh meter status to check progress, then sync when bills are ready.");
+    setUtilityConsent(old=>({...old,[connection_id+":"+meter_id]:false}));
   }
   async function connectSpinwheel(){
     setBusy(true);setSpinwheelSending(true);setSpinwheelFeedback(null);setError("");setNotice("");
@@ -131,12 +154,33 @@ export function BillSources({view}: {view:"confirmed"|"predicted"|"history"}) {
         </div>
         <div className="space-y-3 rounded-xl border border-line p-4">
           <h3 className="font-semibold">UtilityAPI · Utility statements</h3>
-          <p className="text-xs text-muted">Authorize utility accounts through this Ahead-created form, then click Check authorization &amp; sync after data collection completes. Actual amounts due come only from Accounting Billing Summaries; ordinary bill history appears separately under Utility History.</p>
-          <button className={primary} disabled={busy||!overview?.configured.utilityapi} onClick={()=>void createUtilityForm()}>Create utility authorization</button>
+          <p className="text-xs text-muted">First authorize a utility account. Then review each meter and explicitly request historical collection. An authorization alone does not collect bills. DEMO collection is free; real collection may incur provider charges. Collected statements appear in Utility History, never as confirmed amounts due.</p>
+          <button className={primary} disabled={busy||!overview?.configured.utilityapi} onClick={()=>{if(utilityLinks.length&&!window.confirm("Create another separate UtilityAPI authorization? Your existing connections will remain unchanged."))return;void createUtilityForm();}}>{utilityLinks.length?"Create another utility authorization":"Create utility authorization"}</button>
           {formUrl&&<a className="block text-sm font-semibold text-accent underline" href={formUrl} target="_blank" rel="noopener noreferrer">Continue to UtilityAPI authorization</a>}
-          {utilityLinks.map(c=><div key={c.id} className="flex flex-wrap gap-2 items-center border-t border-line pt-2"><span className="text-xs text-muted">{c.state} · {sourceDate(c.last_success_at)}</span>
-            <button className={secondary} disabled={busy} onClick={()=>void run(()=>api.utilitySync(c.id),r=>`UtilityAPI synchronized: ${r.confirmed} confirmed, ${r.incomplete} incomplete and ${r.history} historical bills. ${r.synced === 0 ? "No records yet; check whether UtilityAPI has finished collecting data." : "See the corresponding Bills tab."}`)}>Check authorization & sync</button>
-            <button className={secondary} disabled={busy} onClick={()=>{if(window.confirm("Revoke this UtilityAPI data authorization and remove its records?"))void run(()=>api.removeBillSource(c.id),"UtilityAPI authorization revoked.");}}>Disconnect</button>
+          {utilityLinks.map(c=><div key={c.id} className="space-y-3 border-t border-line pt-3">
+            <div className="flex flex-wrap gap-2 items-center">
+              <span className="text-xs text-muted">{c.state} · {sourceDate(c.last_success_at)}</span>
+              <button className={secondary} disabled={busy} onClick={()=>void run(()=>api.utilityStatus(c.id),"Meter status refreshed.")}>Refresh meter status</button>
+              <button className={secondary} disabled={busy} onClick={()=>void run(()=>api.utilitySync(c.id),r=>`UtilityAPI synchronized: ${r.confirmed} confirmed, ${r.incomplete} incomplete and ${r.history} historical bills. ${r.synced===0?"No bill records available yet; check the meter collection status.":"See the corresponding Bills tab."}`)}>Check authorization &amp; sync</button>
+              <button className={secondary} disabled={busy} onClick={()=>{if(window.confirm("Revoke this UtilityAPI data authorization and remove its records?"))void run(()=>api.removeBillSource(c.id),"UtilityAPI authorization revoked.");}}>Disconnect</button>
+            </div>
+            {utilityStatusErrors[c.id]&&<p role="alert" className="text-xs text-act">Unable to verify meters: {utilityStatusErrors[c.id]}</p>}
+            {utilityStatuses[c.id]&&!utilityStatuses[c.id].authorized&&<p className="text-xs text-muted">Awaiting authorization. Complete the UtilityAPI form, then refresh meter status.</p>}
+            {utilityStatuses[c.id]?.authorized&&utilityStatuses[c.id].meters.length===0&&<p className="text-xs text-muted">Authorized, but UtilityAPI has not supplied any meters yet. Refresh status later.</p>}
+            {utilityStatuses[c.id]?.meters.map((m,index)=>{
+              const key=c.id+":"+m.meter_id;
+              return <div key={m.meter_id} className="rounded-xl border border-line p-3 space-y-2">
+                <p className="text-sm font-semibold">{m.utility} · Meter {index+1} {m.demo?"(DEMO / test)":"(real utility)"}</p>
+                <p className="text-xs text-muted">{utilityMeterMessage(m.state,m.bill_count)}</p>
+                {m.state==="needs_collection"&&(m.can_collect?<>
+                  <label className="text-xs text-muted flex items-start gap-2">
+                    <input type="checkbox" checked={utilityConsent[key]===true} onChange={e=>setUtilityConsent(old=>({...old,[key]:e.target.checked}))}/>
+                    <span>{m.demo?"I authorize one-time collection of 12 months of free, synthetic DEMO utility history.":"I authorize one-time collection of 12 months of real utility history. This may incur provider charges; the final price is not shown by Ahead."}</span>
+                  </label>
+                  <button className={secondary} disabled={busy||utilityConsent[key]!==true} onClick={()=>void collectUtilityHistory(c.id,m.meter_id,m.demo)}>Collect 12 months of history</button>
+                </>:<p className="text-xs text-muted">Real-meter collection requires operator billing approval and two independent deployment flags before user consent is accepted.</p>)}
+              </div>;
+            })}
           </div>)}
           {!overview?.configured.utilityapi&&<p className="text-xs text-muted">Administrator setup needed: UTILITYAPI_TOKEN.</p>}
         </div>

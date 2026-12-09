@@ -53,7 +53,7 @@ def test_worker_heartbeat_and_operator_status(tmp_path, monkeypatch):
     monkeypatch.setenv("AHEAD_OPS_TOKEN", "Q" * 40)
     appdb.initialize()
     with appdb.connect() as c:
-        assert [r["version"] for r in appdb.execute(c, "SELECT version FROM app_schema_migrations ORDER BY version")] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        assert [r["version"] for r in appdb.execute(c, "SELECT version FROM app_schema_migrations ORDER BY version")] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     with TestClient(main.app) as c:
         def status():
             return c.get("/ops/status", headers={"X-Ahead-Ops-Token": "Q" * 40}).json()
@@ -92,7 +92,7 @@ def test_upgrade_existing_milestone5_database_in_place(tmp_path, monkeypatch):
         c.execute("INSERT INTO app_sessions (token_hash,user_id,csrf,expires_at,created_at,id) VALUES ('hash','m5-user','token',9999999999,1,'original-session-id')")
     appdb.initialize()
     with appdb.connect() as c:
-        assert [r["version"] for r in appdb.execute(c, "SELECT version FROM app_schema_migrations ORDER BY version")] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        assert [r["version"] for r in appdb.execute(c, "SELECT version FROM app_schema_migrations ORDER BY version")] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         assert appdb.execute(c, "SELECT email FROM app_users WHERE id='m5-user'").fetchone()["email"] == "from-m5@example.test"
         assert appdb.execute(c, "SELECT id FROM app_sessions WHERE user_id='m5-user'").fetchone()["id"] == "original-session-id"
         assert appdb.execute(c, "SELECT COUNT(*) AS n FROM app_worker_heartbeat").fetchone()["n"] == 0

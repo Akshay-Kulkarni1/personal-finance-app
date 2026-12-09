@@ -67,13 +67,24 @@ EXPORT_TABLES = {
     "bills": """SELECT id,payee,amount_x100,currency,first_due_date,frequency,notes,status,
         created_at,updated_at FROM app_bills WHERE user_id=? ORDER BY id""",
     "bill_occurrences": """SELECT bill_id,due_date,status,paid_at,paid_amount_x100,
-        transaction_source,transaction_id,updated_at FROM app_bill_occurrences
+        transaction_source,transaction_id,updated_at,expected_amount_x100,payee_at_settlement FROM app_bill_occurrences
         WHERE user_id=? ORDER BY bill_id,due_date""",
     "bill_source_links": """SELECT id,provider,state,environment,consent_at,created_at,last_success_at,last_error
         FROM app_bill_source_links WHERE user_id=? ORDER BY created_at""",
     "bill_source_records": """SELECT id,source_link_id,provider,kind,payee,account_label,due_date,
         amount_x100,currency,amount_role,statement_date,observed_at,active,user_hidden
         FROM app_bill_source_records WHERE user_id=? ORDER BY id""",
+    "utility_meter_collections": """SELECT source_link_id,state,duration_months,consent_at,
+        requested_at,updated_at FROM app_utility_meter_collections WHERE user_id=?
+        ORDER BY requested_at,id""",
+    "spinwheel_profile_quota": """SELECT requested_at,consent_at,consent_version
+        FROM app_spinwheel_profile_quota WHERE user_id=?""",
+    "utility_real_service_claims": """SELECT requested_at,consent_version
+        FROM app_utility_real_service_claims WHERE user_id=? ORDER BY requested_at""",
+    "utility_form_quota": """SELECT requested_at
+        FROM app_utility_form_quota WHERE user_id=?""",
+    "utility_real_collection_quota": """SELECT requested_at,consent_at,consent_version
+        FROM app_utility_real_collection_quota WHERE user_id=?""",
     "bank_sync_status": """SELECT connection_id,status,attempts,last_success_at
         FROM app_bank_sync_jobs WHERE user_id=? ORDER BY connection_id""",
     "audit_history": """SELECT action,created_at,detail FROM app_audit WHERE user_id=? ORDER BY created_at,id""",

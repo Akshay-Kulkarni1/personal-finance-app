@@ -55,6 +55,25 @@ EXPORT_TABLES = {
     "bank_transactions": """SELECT id,connection_id,account_id,date,amount,amount_decimal,
         currency,name,merchant,category,pending,pending_transaction_id
         FROM app_bank_transactions WHERE user_id=? ORDER BY date,id""",
+    "manual_accounts": """SELECT id,name,currency,opening_balance_x100,created_at
+        FROM app_manual_accounts WHERE user_id=? ORDER BY id""",
+    "manual_transactions": """SELECT id,request_id,account_id,date,amount_x100,currency,name,merchant,
+        category_id,activity_type,transfer_group_id,created_at FROM app_manual_transactions
+        WHERE user_id=? ORDER BY date,id""",
+    "transaction_categories": """SELECT id,name,created_at FROM app_transaction_categories
+        WHERE user_id=? ORDER BY id""",
+    "transaction_overrides": """SELECT bank_transaction_id,activity_type,category_id,category_set
+        FROM app_transaction_overrides WHERE user_id=? ORDER BY bank_transaction_id""",
+    "bills": """SELECT id,payee,amount_x100,currency,first_due_date,frequency,notes,status,
+        created_at,updated_at FROM app_bills WHERE user_id=? ORDER BY id""",
+    "bill_occurrences": """SELECT bill_id,due_date,status,paid_at,paid_amount_x100,
+        transaction_source,transaction_id,updated_at FROM app_bill_occurrences
+        WHERE user_id=? ORDER BY bill_id,due_date""",
+    "bill_source_links": """SELECT id,provider,state,environment,consent_at,created_at,last_success_at,last_error
+        FROM app_bill_source_links WHERE user_id=? ORDER BY created_at""",
+    "bill_source_records": """SELECT id,source_link_id,provider,kind,payee,account_label,due_date,
+        amount_x100,currency,amount_role,statement_date,observed_at,active,user_hidden
+        FROM app_bill_source_records WHERE user_id=? ORDER BY id""",
     "bank_sync_status": """SELECT connection_id,status,attempts,last_success_at
         FROM app_bank_sync_jobs WHERE user_id=? ORDER BY connection_id""",
     "audit_history": """SELECT action,created_at,detail FROM app_audit WHERE user_id=? ORDER BY created_at,id""",
@@ -112,6 +131,10 @@ def delete_account(body: ConfirmIdentity, response: Response, who=Depends(auth.r
         remaining = appdb.execute(c, "SELECT COUNT(*) AS n FROM app_bank_connections WHERE user_id=?", (who["id"],)).fetchone()["n"]
         if remaining:
             raise HTTPException(409, "Disconnect every bank in Banks before deleting your Ahead account")
+        provider_links = appdb.execute(c, "SELECT COUNT(*) AS n FROM app_bill_source_links WHERE user_id=?",
+                                       (who["id"],)).fetchone()["n"]
+        if provider_links:
+            raise HTTPException(409, "Disconnect billing data providers before deleting your Ahead account")
         _confirm(c, who["id"], body)
         # The audit table intentionally has no FK; purge it explicitly.
         appdb.execute(c, "DELETE FROM app_audit WHERE user_id=?", (who["id"],))

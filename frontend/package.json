@@ -6,7 +6,10 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test:routes": "node --experimental-strip-types --test tests/route-access.test.mjs",
+    "test:money": "node --experimental-strip-types --test tests/manual-amount.test.mjs tests/money-presentation.test.mjs",
+    "test:sources": "node --experimental-strip-types --test tests/spinwheel-phone.test.mjs"
   },
   "dependencies": {
     "framer-motion": "^11.18.2",
